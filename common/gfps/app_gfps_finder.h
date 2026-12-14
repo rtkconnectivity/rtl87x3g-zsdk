@@ -104,6 +104,8 @@ void app_gfps_finder_set_ring_param(void);
 
 bool app_gfps_finder_provisoned(void);
 
+bool app_gfps_finder_owner_authenticated(void);
+
 /**
  * @brief get utp mode
  *

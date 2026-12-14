@@ -11,7 +11,6 @@
 #include "section.h"
 #include "rtl876x_uart.h"
 #include "indirect_access.h"
-#include "console_uart.h"
 
 static uint32_t dlps_bitmap;
 
@@ -73,8 +72,6 @@ RAM_TEXT_SECTION void app_dlps_exit_callback(void)
     DBG_DIRECT("dump aon reg. 0x126 = 0x%x, 0x128 = 0x%x, 0x130 = 0x%x, 0x132 = 0x%x",
                btaon_fast_read_safe(0x126), btaon_fast_read_safe(0x128), btaon_fast_read_safe(0x130),
                btaon_fast_read_safe(0x132));
-
-    console_uart_exit_low_power(power_mode_get());
 }
 
 void app_dlps_init(void)

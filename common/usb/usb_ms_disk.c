@@ -11,12 +11,12 @@
 #if defined(CONFIG_ZEPHYR_REALTEK_APP_MODULE)
 #include <zephyr/storage/disk_access.h>
 #include "usb_ms_driver.h"
+#include "app_fs_if.h"    /* for g_fatfs_disk_name */
 #include "os_mem.h"
 #include <string.h>
 #include "rtk_errno.h"
 #include "trace.h"
 
-#define DISK_DRIVE_NAME  CONFIG_MMC_VOLUME_NAME //CONFIG_SDMMC_VOLUME_NAME
 #else
 #include "errno.h"
 #include "usb_ms_driver.h"
@@ -45,12 +45,11 @@ void *usb_ms_disk_buffer_alloc(uint32_t blk_num)
 #if defined(CONFIG_ZEPHYR_REALTEK_APP_MODULE)
     uint32_t blk_len;
 
-    if (disk_access_ioctl(DISK_DRIVE_NAME, DISK_IOCTL_GET_ERASE_BLOCK_SZ, &blk_len) != 0) { return NULL; }
-
-    /* card_ioctl() reports block_size 0 for an uninitialized card without failing,
-     * so a zero length must be rejected here or a NULL buffer is handed to the
-     * MS driver and the first CBW transfer faults.
-     */
+    if (g_fatfs_disk_name == NULL) { return NULL; }
+    if (disk_access_ioctl(g_fatfs_disk_name, DISK_IOCTL_GET_ERASE_BLOCK_SZ, &blk_len) != 0)
+    {
+        return NULL;
+    }
     if (blk_len == 0) { return NULL; }
 
     return os_mem_zalloc(OS_MEM_TYPE_DATA, blk_num * blk_len);
@@ -75,7 +74,8 @@ static int usb_ms_disk_read(uint32_t lba, uint32_t blk_num, uint8_t *data)
     int ret = ESUCCESS;
 
 #if defined(CONFIG_ZEPHYR_REALTEK_APP_MODULE)
-    if (disk_access_read(DISK_DRIVE_NAME, data, lba, blk_num) != 0)
+    if (g_fatfs_disk_name == NULL) { return -EIO; }
+    if (disk_access_read(g_fatfs_disk_name, data, lba, blk_num) != 0)
     {
         ret = -EIO;
     }
@@ -95,7 +95,8 @@ static int usb_ms_disk_write(uint32_t lba, uint32_t blk_num, uint8_t *data)
     int ret = ESUCCESS;
 
 #if defined(CONFIG_ZEPHYR_REALTEK_APP_MODULE)
-    if (disk_access_write(DISK_DRIVE_NAME, data, lba, blk_num) != 0)
+    if (g_fatfs_disk_name == NULL) { return -EIO; }
+    if (disk_access_write(g_fatfs_disk_name, data, lba, blk_num) != 0)
     {
         ret = -EIO;
     }
@@ -112,7 +113,8 @@ static int usb_ms_disk_write(uint32_t lba, uint32_t blk_num, uint8_t *data)
 static bool usb_ms_disk_is_ready(void)
 {
 #if defined(CONFIG_ZEPHYR_REALTEK_APP_MODULE)
-    return (disk_access_status(DISK_DRIVE_NAME) == DISK_STATUS_OK);
+    /* Only report ready when a disk is actually mounted */
+    return (g_fatfs_disk_name != NULL);
 #else
     return true;
 #endif
@@ -122,8 +124,12 @@ static int usb_ms_disk_capacity_get(uint32_t *max_lba, uint32_t *blk_len)
 {
 
 #if defined(CONFIG_ZEPHYR_REALTEK_APP_MODULE)
-    if (disk_access_ioctl(DISK_DRIVE_NAME, DISK_IOCTL_GET_SECTOR_COUNT, max_lba) != 0) { return -EIO; }
-    if (disk_access_ioctl(DISK_DRIVE_NAME, DISK_IOCTL_GET_ERASE_BLOCK_SZ, blk_len) != 0) { return -EIO; }
+    if (g_fatfs_disk_name == NULL)
+    {
+        return -EIO;
+    }
+    if (disk_access_ioctl(g_fatfs_disk_name, DISK_IOCTL_GET_SECTOR_COUNT, max_lba) != 0) { return -EIO; }
+    if (disk_access_ioctl(g_fatfs_disk_name, DISK_IOCTL_GET_ERASE_BLOCK_SZ, blk_len) != 0) { return -EIO; }
     *max_lba = (*max_lba) - 1;
 #else
 //    *max_lba =  sd_if_get_dev_block_num(USB_MS_DISK_SDHC_ID);
@@ -156,19 +162,16 @@ static T_DISK_DRIVER usb_ms_disk_driver =
 int usb_ms_disk_init(void)
 {
 #if defined(CONFIG_ZEPHYR_REALTEK_APP_MODULE)
-    if (disk_access_status(DISK_DRIVE_NAME) != DISK_STATUS_OK)
+    if (g_fatfs_disk_name != NULL)
     {
-        APP_PRINT_WARN1("usb_ms_disk_init: disk %s not ready", TRACE_STRING(DISK_DRIVE_NAME));
-        return -EIO;
-    }
+        if (disk_access_ioctl(g_fatfs_disk_name, DISK_IOCTL_GET_ERASE_BLOCK_SZ,
+                              &usb_ms_disk_driver.blk_size) != 0) { return -EIO; }
 
-    if (disk_access_ioctl(DISK_DRIVE_NAME, DISK_IOCTL_GET_ERASE_BLOCK_SZ,
-                          &usb_ms_disk_driver.blk_size) != 0) { return -EIO; }
-
-    if (usb_ms_disk_driver.blk_size == 0)
-    {
-        APP_PRINT_WARN0("usb_ms_disk_init: blk_size 0");
-        return -EIO;
+        if (usb_ms_disk_driver.blk_size == 0)
+        {
+            APP_PRINT_WARN0("usb_ms_disk_init: blk_size 0");
+            return -EIO;
+        }
     }
 #endif
 

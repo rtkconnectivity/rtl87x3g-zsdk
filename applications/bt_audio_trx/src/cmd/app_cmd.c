@@ -88,6 +88,7 @@
 
 #if defined(CONFIG_WIFI_8711_CMD)
 #include "app_spi_atcmd.h"
+#include "spi_atcmd_demo.h"
 #include "spi_tcp_tp_test.h"
 #endif
 
@@ -1410,10 +1411,10 @@ void app_handle_cmd_set(uint8_t *cmd_ptr, uint16_t cmd_len, uint8_t cmd_path, ui
 #endif
 
 #if (defined(CONFIG_WIFI_8711_CMD) || F_APP_WIFI_UART_CMD)
+    /* cmd_ptr[2] is a T_HOST_WIFI_AT_ACT; each engine maps it internally. */
     case CMD_AT_CMD_WLCONN:
         {
 #if defined(CONFIG_WIFI_8711_CMD)
-            extern void app_spi_atcmd_demo(uint8_t type);
             app_spi_atcmd_demo(cmd_ptr[2]);
 #elif F_APP_WIFI_UART_CMD
             /* bt_audio_trx keeps the UART AT-cmd path for rtl8783gbf; watch is
@@ -1501,6 +1502,7 @@ void app_handle_cmd_set(uint8_t *cmd_ptr, uint16_t cmd_len, uint8_t cmd_path, ui
  * previously (SPI||UART), which wrongly pulled them into the gtp build and
  * broke the link). */
 #include "wifi_app.h"
+#include "app_dlps.h"
 uint8_t wifi_enable_flag = 0;
 extern int sdio_tx_test(char *p_param);
 #endif
@@ -1570,6 +1572,8 @@ void ai_record_cmd_wifi_8720c_handle(uint8_t path, uint16_t length, uint8_t *p_v
             if (p_value[2])
             {
                 wifi_init();
+                /* Bypasses app_ai_record_wifi.c, so hold DLPS here too. */
+                app_dlps_disable(APP_DLPS_ENTER_CHECK_WIFI_PWR_ON);
                 wifi_enable(true);
                 wifi_sdio_init();
                 wifi_enable_flag = 1;
@@ -1577,6 +1581,7 @@ void ai_record_cmd_wifi_8720c_handle(uint8_t path, uint16_t length, uint8_t *p_v
             else
             {
                 wifi_enable(false);
+                app_dlps_enable(APP_DLPS_ENTER_CHECK_WIFI_PWR_ON);
             }
 #endif
         }

@@ -1,6 +1,6 @@
 # RTL87x3G Common SDK
 
-This repository is the west manifest repository for the RTL87x3G Common SDK. The examples below use `common/v1.0.0.21`; replace it with the required version tag when necessary.
+This repository is the west manifest repository for the RTL87x3G Common SDK. The examples below use `common/v1.0.0.22`; replace it with the required version tag when necessary.
 
 ## Documentation
 
@@ -9,7 +9,7 @@ For the complete SDK documentation, see the [RealMCU RTL87x3G SDK Documentation]
 ## Initialize a Specific Version
 
 ```bash
-west init -m https://github.com/rtkconnectivity/rtl87x3g-zsdk.git --mr common/v1.0.0.21 rtl87x3g-common-sdk
+west init -m https://github.com/rtkconnectivity/rtl87x3g-zsdk.git --mr common/v1.0.0.22 rtl87x3g-common-sdk
 cd rtl87x3g-common-sdk
 west update
 ```
@@ -23,7 +23,7 @@ Check out the required version tag in `realtek-app`, then update the other west-
 ```bash
 cd rtl87x3g-common-sdk/zephyrproject/realtek-app
 git fetch
-git checkout common/v1.0.0.21
+git checkout common/v1.0.0.22
 west update
 ```
 

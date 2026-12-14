@@ -74,6 +74,10 @@ config REALTEK_APP_AI_AUTH
 	help
 		Enable AI Record RTK authentication module.
 
+# Packaged images are named bt_audio_trx[_bankN]_MP-*.bin
+config RTK_POST_BUILD_APP_NAME
+	default "bt_audio_trx"
+
 menu "Zephyr Kernel"
 	source "Kconfig.zephyr"
 endmenu

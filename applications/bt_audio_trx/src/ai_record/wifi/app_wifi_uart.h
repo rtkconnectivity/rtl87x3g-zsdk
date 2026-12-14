@@ -11,52 +11,88 @@
 extern "C" {
 #endif /* __cplusplus */
 
-#include <stdio.h>
-#include "app_msg.h"
+#include <stdbool.h>
+#include <stdint.h>
 
-typedef enum
-{
-    IO_WIFI_UART_AT_CMD_IND,
-    IO_WIFI_UART_EXIT_DLPS,
-    /* Posted by the WiFi task after it finishes the blocking module bring-up,
-     * so the deferred ATPN connect is actually sent from the main app task
-     * (same task context as the proven phone-driven 0x8440 demo), not the
-     * WiFi task. Handled via the registered deferred-send callback below. */
-    IO_WIFI_UART_SEND_CONNECT,
-} IO_WIFI_UART_MSG_TYPE;
-
-typedef void (*P_WIFI_UART_RX_PARSER)(void);
-typedef void (*P_WIFI_UART_DEFERRED_CB)(void);
-
-bool app_wifi_uart_msg_send(IO_WIFI_UART_MSG_TYPE subtype, void *param_buf);
-void app_wifi_uart_msg_handle(T_IO_MSG *io_msg);
-void app_wifi_uart_rx_parser_register(P_WIFI_UART_RX_PARSER cb_func);
-
-/* Register the callback run on the main app task when IO_WIFI_UART_SEND_CONNECT
- * is received. Lets the connect owner (app_ai_record_file_trans) keep its send
- * logic without app_wifi_uart depending on it, mirroring the rx parser hook. */
-void app_wifi_uart_deferred_connect_register(P_WIFI_UART_DEFERRED_CB cb_func);
-
+/**
+ * @brief Initialize the Wi-Fi UART device, RX buffers, and MP semaphore.
+ */
 void app_wifi_uart_init(void);
+
+/* Restart uart3 DMA RX (DMA channel is lost across DLPS). */
+void app_wifi_uart_rx_rearm(void);
+
+/**
+ * @brief Store received UART data in the console ring buffer.
+ *
+ * @param recv_buf Received data buffer.
+ * @param recv_len Received data length in bytes.
+ */
 void wifi_uart_console_recv(uint8_t *recv_buf, uint16_t recv_len);
 
-/* "COMMAND READY" boot-banner gate. Reset before powering the module, then
- * poll app_wifi_uart_module_is_ready() to know the module finished booting and
- * the UART link is alive before issuing the first AT command. */
-void app_wifi_uart_reset_module_ready(void);
-bool app_wifi_uart_module_is_ready(void);
+/* AT command interface. */
 
+/**
+ * @brief Send an AT command asynchronously.
+ *
+ * @param tx_data Command data.
+ * @param size Command length in bytes.
+ * @return true if transmission starts successfully, false otherwise.
+ */
 bool atcmd_send(const uint8_t *tx_data, int size);
+
+/**
+ * @brief Read data from the AT command receive buffer.
+ *
+ * @param recv_buf Output buffer.
+ * @param recv_len Output buffer size in bytes.
+ * @return Number of bytes read.
+ */
 uint16_t atcmd_recv(uint8_t *recv_buf, uint16_t recv_len);
 
+/* MP command interface. */
+
+/**
+ * @brief Switch the UART receive path to MP command mode.
+ *
+ * @return 0 on success.
+ */
 int mp_open(void);
+
+/**
+ * @brief Reset the UART receive path after MP operations.
+ *
+ * @return 0 on success.
+ */
 int mp_close(void);
+
+/**
+ * @brief Send an MP command asynchronously.
+ *
+ * @param cmd_buf Command data.
+ * @param cmd_len Command length in bytes.
+ */
 void mp_send(uint8_t *cmd_buf, uint16_t cmd_len);
+
+/**
+ * @brief Wait for and read an MP command response.
+ *
+ * @param recv_buf Output buffer.
+ * @param recv_len Output buffer size in bytes.
+ * @return Number of bytes read, or 0 if no response is received.
+ */
 uint16_t mp_recv(uint8_t *recv_buf, uint16_t recv_len);
+
+/**
+ * @brief Set the UART baud rate and restart reception.
+ *
+ * @param baud Target baud rate.
+ * @return 0 on success, otherwise an error code.
+ */
 int mp_set_baudrate(uint32_t baud);
 
 #ifdef __cplusplus
 }
 #endif /* __cplusplus */
 
-#endif /* _WIFI_UART_H_ */
+#endif /* _APP_WIFI_UART_H_ */

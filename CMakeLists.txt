@@ -12,3 +12,8 @@ set(REALTEK_APP_DIR ${CMAKE_CURRENT_LIST_DIR} CACHE PATH "RTK root directory")
 add_subdirectory(subsys)
 add_subdirectory(common)
 zephyr_include_directories(include)
+
+include(cmake/post_build.cmake)
+rtk_post_build_auto()
+# Defines rtk_honeygui_userdata() for the applications
+include(cmake/honeygui_userdata.cmake)

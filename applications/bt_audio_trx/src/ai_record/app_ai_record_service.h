@@ -77,6 +77,20 @@ typedef struct
     uint16_t  length;      /**< total length, >= 2. */
 } T_RECORD_TRANS_WRITE_MSG;
 
+typedef struct
+{
+    uint8_t notification_index;
+    uint16_t cccd_bits;
+} T_RECORD_TRANS_CCCD_MSG;
+
+typedef struct
+{
+    uint8_t conn_id;
+    uint16_t conn_handle;
+    uint16_t cid;
+    T_GAP_CHANN_TYPE chann_type;
+} T_RECORD_TRANS_LINK;
+
 /** @brief  Discriminated union of upstream events.
  *
  *  Active member is determined by the `type` parameter passed to the
@@ -84,8 +98,8 @@ typedef struct
  */
 typedef union
 {
-    uint8_t                  notification_index;  /**< CCCD update: affected notify char index */
-    T_RECORD_TRANS_WRITE_MSG write;                /**< Write event: raw payload pointer + length */
+    T_RECORD_TRANS_CCCD_MSG  cccd;
+    T_RECORD_TRANS_WRITE_MSG write;
 } T_RECORD_TRANS_UPSTREAM_MSG_DATA;
 
 /** @brief  Service callback data passed to the application callback.
@@ -97,10 +111,7 @@ typedef union
  */
 typedef struct
 {
-    uint8_t                          conn_id;       /**< LE conn_id; 0xFF for BR/EDR. */
-    uint16_t                         conn_handle;   /**< ACL handle. */
-    uint16_t                         cid;           /**< ATT channel id. */
-    uint16_t                         chann_type;    /**< T_GAP_CHANN_TYPE. */
+    T_RECORD_TRANS_LINK link;
     T_RECORD_TRANS_UPSTREAM_MSG_DATA msg_data;
 } T_RECORD_TRANS_CALLBACK_DATA;
 
@@ -140,6 +151,19 @@ T_SERVER_ID record_trans_reg_srv(P_FUN_RECORD_TRANS_SERVER_APP_CB app_cb);
  */
 bool record_trans_service_send_notification(uint16_t conn_handle, uint16_t cid,
                                             uint8_t *p_data, uint16_t data_len);
+
+/**
+ * @brief  LE link reached GAP_CONN_STATE_CONNECTED.
+ *
+ *         Replays a CCCD that the stack restored for a bonded peer while the
+ *         link was still connecting (cid=0, not yet resolvable). If the link
+ *         still cannot be resolved, the CCCD stays parked and is replayed on
+ *         the first write instead.
+ */
+void record_trans_service_le_connected(uint16_t conn_handle);
+
+/** @brief  LE link disconnected: drop any parked CCCD for it. */
+void record_trans_service_le_disconnected(uint16_t conn_handle);
 
 #if CONFIG_RECORD_TRANS_GATT_OVER_BREDR
 /**

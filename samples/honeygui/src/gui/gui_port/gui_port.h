@@ -20,6 +20,11 @@ extern "C" {
 void gui_port_dc_init(void);
 void gui_port_indev_init(void);
 void gui_port_os_init(void);
+void gui_port_acc_init(void);
+void gui_port_acc_deinit(void);
+void gui_port_fs_init(void);
+void gui_port_ftl_init(void);
+void gui_port_audio_init(void);
 #ifdef __cplusplus
 }
 #endif

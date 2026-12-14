@@ -13,6 +13,7 @@
 #include "os_mem.h"
 #include "os_queue.h"
 #include "wifi_file_upload.h"
+#include "app_ai_record_wifi.h"
 #include "wifi_sdio.h"
 #include "wifi_desc.h"
 #include "wifi_app.h"
@@ -59,6 +60,7 @@ static struct
     uint16_t          peer_port;
     bool              cancel_pending;
     bool              start_evt_sent;
+    uint8_t           end_retry;
 } s_upload;
 
 /* Scan context --------------------------------------------------------- */
@@ -270,70 +272,87 @@ static inline uint32_t get_u32_le(const uint8_t *p)
 
 static uint8_t s_tx_seq;
 
+/* Per-call wait for a free SDIO TX BD; short so the wifi task keeps
+ * servicing other msgs, the caller retries via post_tick(). */
+#define SDIO_TX_WAIT_MS     20u
+/* Wait for the last (END) frame to leave the queue. */
+#define SDIO_TX_END_WAIT_MS 3000u
+/* Resends of a dropped END chunk before EVT error. */
+#define SDIO_TX_END_RETRY   2u
+
+/* Write out queued packets, polling 1 ms while no TX BD is free. */
+static bool sdio_tx_drain(uint32_t wait_ms)
+{
+    extern T_OS_QUEUE sdio_write_queue;
+    uint32_t start = k_uptime_get_32();
+
+    while (sdio_write_queue.count)
+    {
+        T_WIFI_SDIO_WRITE_QUEUE *write_pkt = wifi_sdio_data_write_queue_peek(0);
+        if (!wifi_sdio_write_data(write_pkt))
+        {
+            wifi_sdio_data_write_queue_flush(1);
+            continue;
+        }
+        if (k_uptime_get_32() - start >= wait_ms)
+        {
+            return false;
+        }
+        WDG_Kick();
+        k_msleep(1);
+    }
+    return true;
+}
+
+/* Session end: the last frame must go out now, or be dropped so the next
+ * session does not start by sending this one's stale tail. */
+static bool sdio_tx_drain_end(void)
+{
+    extern T_OS_QUEUE sdio_write_queue;
+
+    if (!sdio_tx_drain(SDIO_TX_END_WAIT_MS))
+    {
+        uint8_t dropped = (uint8_t)sdio_write_queue.count;
+
+        APP_PRINT_ERROR1("[wifi_upload] end frame not sent, drop %d", dropped);
+        wifi_sdio_data_write_queue_flush(dropped);
+        s_tx_seq -= dropped;   /* never sent: a resend reuses the seq */
+        return false;
+    }
+    return true;
+}
+
 /*
  * Wrap inner content already written at s_tx_buf + FRAME_PREFIX_LEN with
- * the outer frame header (0xAA / Seq / Length) and queue it for SDIO TX.
- * No trailing checksum - mirrors the BLE protocol convention.
- * Returns false if the SDIO write queue is full - caller should retry.
- *
- * NOTE: when the cached tx_bd_num is 0, we refresh it from the hardware
- * register and only bail out if it is STILL 0 after refresh.
+ * the outer frame header (0xAA / Seq / Length) and send it over SDIO.
+ * Returns false only if nothing was queued - caller may retry.
+ * A queued frame is committed: it is never re-filled, so the peer never
+ * sees duplicate frames or seq gaps.
  */
 static bool frame_and_send(uint32_t ip, uint16_t port, uint16_t inner_len)
 {
-    uint8_t seq = s_tx_seq++;
+    /* flush leftovers first so a retry cannot queue a second copy */
+    if (!sdio_tx_drain(SDIO_TX_WAIT_MS))
+    {
+        APP_PRINT_ERROR0("[wifi_upload] frame_and_send: SDIO tx buffer full");
+        return false;
+    }
+
     s_tx_buf[0] = FRAME_SYNC_BYTE;
-    s_tx_buf[1] = seq;
+    s_tx_buf[1] = s_tx_seq;
     put_u16_le(s_tx_buf + 2, inner_len);
 
-    extern uint16_t tx_bd_num;
-    if (tx_bd_num == 0)
-    {
-        /* Poll the hardware register multiple times - the WiFi module may
-         * free TX BDs shortly after the cached value hit 0.  Each iteration
-         * waits 3 ms then refreshes from hardware; bail after 5 attempts
-         * so the caller can schedule a retry via post_tick(). */
-        for (int i = 0; i < 5; i++)
-        {
-            k_msleep(3);
-            tx_bd_num = wifi_sdio_tx_bd_update();
-            if (tx_bd_num != 0)
-            {
-                break;
-            }
-        }
-        if (tx_bd_num == 0)
-        {
-            APP_PRINT_ERROR0("[wifi_upload] frame_and_send: SDIO tx buffer full");
-            return false;
-        }
-    }
-
-    if (wifi_sdio_data_write_queue_fill(ip, port, s_tx_buf,
-                                        (uint16_t)(FRAME_PREFIX_LEN + inner_len + FRAME_SUFFIX_LEN)))
-    {
-        extern T_OS_QUEUE  sdio_write_queue;
-        while (sdio_write_queue.count)
-        {
-            //  APP_PRINT_INFO1("sdio_write_queue.count = %d", sdio_write_queue.count);
-            T_WIFI_SDIO_WRITE_QUEUE *write_pkt = wifi_sdio_data_write_queue_peek(0);
-            if (!wifi_sdio_write_data(write_pkt))
-            {
-                wifi_sdio_data_write_queue_flush(1);
-            }
-            else
-            {
-                APP_PRINT_INFO0("[wifi_upload] sdio tx buf full");
-                return false;
-            }
-        }
-        return true;
-    }
-    else
+    if (!wifi_sdio_data_write_queue_fill(ip, port, s_tx_buf,
+                                         (uint16_t)(FRAME_PREFIX_LEN + inner_len + FRAME_SUFFIX_LEN)))
     {
         APP_PRINT_ERROR0("[wifi_upload] frame_and_send: SDIO write queue full");
         return false;
     }
+    s_tx_seq++;
+
+    /* if BDs run out it stays queued; the next call writes it out first */
+    (void)sdio_tx_drain(SDIO_TX_WAIT_MS);
+    return true;
 }
 
 /* ====================================================================== */
@@ -524,6 +543,7 @@ static void send_upload_error(uint32_t ip, uint16_t port, uint8_t err)
 {
     uint16_t n = build_upload_error_evt(s_tx_buf + FRAME_PREFIX_LEN, err);
     (void)frame_and_send(ip, port, n);
+    sdio_tx_drain_end();
 }
 
 static void send_scan_error(uint32_t ip, uint16_t port, uint8_t err)
@@ -629,6 +649,7 @@ static void handle_upload_file(const uint8_t *body, uint16_t body_len,
     s_upload.peer_port      = port;
     s_upload.cancel_pending = false;
     s_upload.start_evt_sent = false;
+    s_upload.end_retry      = 0;
     s_upload.file_open      = false;
 
     APP_PRINT_INFO3("[wifi_upload] start path=%s size=%u start_off=%u",
@@ -866,16 +887,7 @@ static uint16_t on_tcp_rx(void *p_data, uint16_t len)
         handle_scan_files(body, blen, peer_ip, peer_pt);
         break;
     case WIFI_UPLOAD_CMD_WIFI_POWER_OFF:
-        /* WiFi power-off arrived over the TCP data channel. Route to the shared
-         * BLE-path power-off (powers the 8783GBF down via wifi_enable(false) +
-         * resets state + restores the BLE interval + sends EVT_WIFI_POWER_OFF over
-         * BLE). The ack is NOT sent over TCP because the power-off tears this
-         * socket down. Defined in ai_record/app_ai_record_file_trans.c. */
-        {
-            extern void app_ai_record_wifi_power_off_from_tcp(const uint8_t *body,
-                                                              uint16_t blen);
-            app_ai_record_wifi_power_off_from_tcp(body, blen);
-        }
+        app_ai_record_wifi_power_off_from_tcp(body, blen);
         break;
     default:
         APP_PRINT_WARN1("[wifi_upload] unknown cmd 0x%04x", cmd_id);
@@ -913,6 +925,7 @@ static void upload_tick(void)
         close_upload();
         uint16_t n = build_upload_cancel_evt(s_tx_buf + FRAME_PREFIX_LEN, 0x01);
         (void)frame_and_send(s_upload.peer_ip, s_upload.peer_port, n);
+        sdio_tx_drain_end();
         app_dlps_enable(APP_DLPS_ENTER_CHECK_INIT);
         s_state = STATE_IDLE;
         return;
@@ -971,6 +984,7 @@ static void upload_tick(void)
                                                 s_upload.seq, 0,
                                                 s_upload.cur_offset, 0);
             (void)frame_and_send(s_upload.peer_ip, s_upload.peer_port, m);
+            sdio_tx_drain_end();
             close_upload();
             app_dlps_enable(APP_DLPS_ENTER_CHECK_INIT);
             s_state = STATE_IDLE;
@@ -1016,6 +1030,28 @@ static void upload_tick(void)
             (void)fs_seek(&s_upload.file, (off_t)s_upload.cur_offset, FS_SEEK_SET);
             // k_msleep(2);
             post_tick();
+            return;
+        }
+
+        if (flag == WIFI_UPLOAD_FLAG_END && !sdio_tx_drain_end())
+        {
+            /* The host waits for END: resend this chunk, else report error. */
+            if (++s_upload.end_retry <= SDIO_TX_END_RETRY)
+            {
+                (void)fs_seek(&s_upload.file, (off_t)s_upload.cur_offset, FS_SEEK_SET);
+                post_tick();
+                return;
+            }
+            APP_PRINT_ERROR0("[wifi_upload] end frame lost, abort");
+            close_upload();
+            send_upload_error(s_upload.peer_ip, s_upload.peer_port,
+                              WIFI_UPLOAD_ERR_TRANSPORT);
+            app_dlps_enable(APP_DLPS_ENTER_CHECK_INIT);
+            if (clk_mgr_upload_handle)
+            {
+                clk_mgr_set_normal_performance(clk_mgr_upload_handle);
+            }
+            s_state = STATE_IDLE;
             return;
         }
 

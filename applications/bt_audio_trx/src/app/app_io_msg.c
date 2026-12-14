@@ -57,10 +57,6 @@
 #include "app_tri_dongle_uac.h"
 #endif
 
-#if F_APP_WIFI_UART_CMD
-#include "app_wifi_uart.h"
-#endif
-
 #if CONFIG_REALTEK_APP_AI_AUTH
 #include "app_rtk_auth.h"
 #endif
@@ -341,13 +337,6 @@ void app_io_msg_handler(T_IO_MSG io_driver_msg_recv)
         break;
 #endif
 
-#if F_APP_WIFI_UART_CMD
-    case IO_MSG_TYPE_UART_AT_CMD:
-        {
-            app_wifi_uart_msg_handle(&io_driver_msg_recv);
-        }
-        break;
-#endif
     default:
         break;
     }

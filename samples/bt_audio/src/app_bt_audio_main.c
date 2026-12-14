@@ -23,7 +23,6 @@
 #include "audio_probe.h"
 #include "app_msg.h"
 #include "app_io_msg.h"
-#include "console_uart.h"
 #include "bt_a2dp.h"
 #include "app_bt_audio_console.h"
 #include "app_bt_audio_link.h"
@@ -59,8 +58,6 @@
 #define BT_AUDIO_MAX_NUMBER_OF_GAP_MESSAGE     0x20      //!<  GAP message queue size
 #define BT_AUDIO_MAX_NUMBER_OF_IO_MESSAGE      0x20      //!<  IO message queue size
 #define BT_AUDIO_MAX_NUMBER_OF_EVENT_MESSAGE   (BT_AUDIO_MAX_NUMBER_OF_GAP_MESSAGE + BT_AUDIO_MAX_NUMBER_OF_IO_MESSAGE)    //!< Event message queue size
-
-#define CONSOLE_UART_RX_BUFFER_SIZE         300
 
 static uint8_t bd_addr_dut1[6]  = {0x13, 0x22, 0x56, 0x77, 0x67, 0x89};
 static uint8_t bd_addr_dut2[6] = {0x89, 0x67, 0x54, 0x14, 0x12, 0x19};
@@ -202,44 +199,6 @@ void board_init(void)
  */
 static void driver_init(void)
 {
-    T_CONSOLE_PARAM console_param;
-    T_CONSOLE_OP    console_op;
-    T_CONSOLE_UART_CONFIG console_uart_config;
-    memset(&console_param, 0x00, sizeof(T_CONSOLE_PARAM));
-    memset(&console_op, 0x00, sizeof(T_CONSOLE_OP));
-    memset(&console_uart_config, 0x00, sizeof(T_CONSOLE_UART_CONFIG));
-
-
-    /* These parameters no need to set in zephyr uart driver*/
-    // console_uart_config.uart_rx_pinmux = 0;
-    // console_uart_config.uart_tx_pinmux = 0;
-    // console_uart_config.data_uart_baud_rate = 0;
-    // console_uart_config.rx_wake_up_pinmux = 0;
-    // console_uart_config.enable_rx_wake_up = 0;
-    // console_uart_config.uart_rx_dma_enable = 0;
-    // console_uart_config.uart_tx_dma_enable = 0;
-
-    console_uart_config.one_wire_uart_support = false; // one-wire uart not support in zephyr uart
-    console_uart_config.callback = NULL;
-    console_uart_config.uart_dma_rx_buffer_size = CONSOLE_UART_RX_BUFFER_SIZE;
-    console_uart_config_init(&console_uart_config);
-
-    console_param.tx_buf_size   = 512;
-    console_param.rx_buf_size   = 512;
-
-    /* These parameters no need to set in zephyr uart driver*/
-    // console_param.tx_wakeup_pin = 0;
-    // console_param.rx_wakeup_pin = 0;
-    // console_op.tx_wakeup_enable = NULL;
-    // console_op.rx_wakeup_enable = NULL;
-    // console_op.wakeup = 0;
-
-    console_op.init = console_uart_init;
-    console_op.write = console_uart_write;
-
-    console_init(&console_param, &console_op);
-    console_set_mode(CONSOLE_MODE_STRING);
-
 #if F_APP_HIFI4_SUPPORT
     audio_probe_dsp2_exist_set(true);
 
@@ -339,7 +298,6 @@ int main(void)
     app_bt_gap_init();
     app_bt_profile_init();
     app_bt_audio_gap_init();
-    app_bt_audio_cmd_register();
 
     os_sched_start();
 

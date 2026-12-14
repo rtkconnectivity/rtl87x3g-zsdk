@@ -164,6 +164,10 @@
 	status = "okay";
 };
 
+&emmc_disk0 {
+	status = "okay";
+};
+
 &i2c1 {
 	status = "okay";
 };

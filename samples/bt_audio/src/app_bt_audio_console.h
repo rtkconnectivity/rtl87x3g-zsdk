@@ -51,8 +51,6 @@ typedef enum
 #define BT_AUDIO_ACTION_HFP_CALL_TERMINATE     0x07
 #define BT_AUDIO_ACTION_HFP_VENDOR_AT_CMD      0x08
 
-void app_bt_audio_cmd_register(void);
-
 /** @} End of APP_BT_AUDIO_CONSOLE */
 
 #ifdef __cplusplus

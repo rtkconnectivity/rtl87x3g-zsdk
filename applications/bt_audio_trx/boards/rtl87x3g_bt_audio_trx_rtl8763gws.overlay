@@ -135,10 +135,13 @@
 	status = "okay";
 };
 
-&display_lcd {
+&emmc_disk0 {
 	status = "okay";
 };
 
+&display_lcd {
+	status = "okay";
+};
 
 / {
     chosen {

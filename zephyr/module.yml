@@ -16,3 +16,6 @@ build:
     # the root of this repository.
     # dts_root: .
     snippet_root: .
+    # Zephyr includes `<module_ext_root>/modules/modules.cmake` early in
+    # find_package(Zephyr); it generates the application VERSION file.
+    module_ext_root: cmake

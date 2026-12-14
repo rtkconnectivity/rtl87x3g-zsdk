@@ -55,6 +55,7 @@ void JPU_test(void)
     // framebuffer = hw_jpeg_load((void *)_acflower, 222201, 300, 168, 3);
 
     JPU_DEC_PARAM dec_param;
+    JPU_DEC_STATE_RECORD record = {0};
     uint8_t *output = NULL;
     uint32_t dec_size = 0, dec_w = 0, dec_h = 0;
 
@@ -69,7 +70,7 @@ void JPU_test(void)
     dec_param.rgbType = JPU_RGB565;
     // DBG_DIRECT("img 0x%x, sz %d", dec_param.data, dec_param.size);
 
-    err = hal_jpu_decode(&dec_param, &output, &dec_size, &dec_w, &dec_h);
+    err = hal_jpu_decode(&dec_param, &record, &output, &dec_size, &dec_w, &dec_h);
     if (err != JPU_SUCCESS)
     {
         DBG_DIRECT("img 0x%x, sz %d", dec_param.data, dec_param.size);

@@ -13,18 +13,11 @@ extern "C" {
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "wifi_transport_types.h"
 
 /**
  * @brief AT Command Types
  */
-#if (AT_CMD_VER == 1)
-typedef enum
-{
-    ATCMD_WLCONN,       // WiFi Connect (AT+WLCONN=)
-    ATCMD_WLDISCONN,    // WiFi Disconnect (AT+WLDISCONN)
-    ATCMD_NUM
-} T_ATCMD_TYPE;
-#else  // AT_CMD_VER == 2
 typedef enum
 {
     ATCMD_ATWS,         //0 WiFi Scan (ATWS)
@@ -44,66 +37,48 @@ typedef enum
     ATCMD_ATWD,         // WiFi Disconnect (ATWD)
     ATCMD_NUM
 } T_ATCMD_TYPE;
-#endif
+
+typedef wifi_at_evt_type_t T_AT_EVT_TYPE;
+typedef wifi_at_rsp_state_t T_AT_CMD_RSP_STATE;
+typedef wifi_at_ip_addr_t T_AT_IP_ADDR;
+typedef wifi_at_done_cb_t app_uart_atcmd_done_cb_t;
+
+#define AT_EVT_CMD_RESPONSE       WIFI_AT_EVT_CMD_RESPONSE
+#define AT_EVT_WIFI_CONNECTED     WIFI_AT_EVT_WIFI_CONNECTED
+#define AT_EVT_WIFI_GOT_IP        WIFI_AT_EVT_WIFI_GOT_IP
+#define AT_EVT_WIFI_DISCONNECTED  WIFI_AT_EVT_WIFI_DISCONNECTED
+#define AT_EVT_UNKNOWN_DATA       WIFI_AT_EVT_UNKNOWN_DATA
+#define AT_EVT_MODULE_READY       WIFI_AT_EVT_MODULE_READY
+
+#define AT_CMD_RSP_STATE_OK       WIFI_AT_RSP_OK
+#define AT_CMD_RSP_STATE_ERROR    WIFI_AT_RSP_ERROR
+#define AT_CMD_RSP_STATE_TIMEOUT  WIFI_AT_RSP_TIMEOUT
 
 /**
- * @brief AT Event Types
+ * @brief Result returned by a command response handler for one received line.
  */
 typedef enum
 {
-    AT_EVT_CMD_RESPONSE,        // Command response (OK/ERROR)
-    AT_EVT_WIFI_CONNECTED,      // WiFi connected
-    AT_EVT_WIFI_DISCONNECTED,   // WiFi disconnected
-    AT_EVT_WIFI_GOT_IP,         // Got IP address
-    AT_EVT_UNKNOWN_DATA,        // Unknown/unsolicited data
-    AT_EVT_MODULE_READY,        // Module boot banner ("COMMAND READY"): AT engine up
-} T_AT_EVT_TYPE;
+    AT_CMD_RSP_NOT_HANDLED,
+    AT_CMD_RSP_IN_PROGRESS,
+    AT_CMD_RSP_DONE_OK,
+    AT_CMD_RSP_DONE_ERROR,
+} T_AT_CMD_RSP_RESULT;
 
 /**
- * @brief AT Command Response State
+ * @brief Per-command response handler from at_cmd_table.
+ *
+ * @param p_param  the response line, starting at the recognized prefix.
+ * @return Parsing state for the current command.
  */
-typedef enum
-{
-    AT_CMD_RSP_STATE_OK,
-    AT_CMD_RSP_STATE_ERROR,
-} T_AT_CMD_RSP_STATE;
-
-/**
- * @brief IP Address Structure
- */
-typedef union
-{
-    uint32_t addr;
-    uint8_t  octets[4];  // [0]=192, [1]=168, [2]=1, [3]=100
-} T_AT_IP_ADDR;
-
-/**
- * @brief AT Command Response Callback
- * @param p_param Response string
- * @return true if handled, false otherwise
- */
-typedef bool (*T_AT_CMD_RSP)(char *p_param);
-
-/**
- * @brief AT Command Version
- * 1: SPI-like (no p_rsp, match by OK/ERROR)
- * 2: UART-like (with p_rsp, match by response prefix)
- */
-#ifndef AT_CMD_VER
-#define AT_CMD_VER  2
-#endif
+typedef T_AT_CMD_RSP_RESULT(*T_AT_CMD_RSP)(char *p_param);
 
 /**
  * @brief AT Command Table Entry
+ *
+ * Responses are matched by prefix (p_rsp), which is what this module's AT set
+ * emits ("[ATPN] OK"). The SPI engine has its own table type in app_spi_atcmd.h.
  */
-#if (AT_CMD_VER == 1)
-typedef struct
-{
-    const char      *p_cmd;         // Command string (e.g., "AT+WLCONN=")
-    T_AT_CMD_RSP     rsp_func;      // Response handler function
-    uint32_t         timeout_ms;    // Timeout in milliseconds
-} T_AT_CMD_TABLE_ENTRY;
-#else  // AT_CMD_VER == 2
 typedef struct
 {
     const char      *p_cmd;         // Command string (e.g., "ATPN=")
@@ -111,7 +86,6 @@ typedef struct
     T_AT_CMD_RSP     rsp_func;       // Response handler function
     uint32_t         timeout_ms;    // Timeout in milliseconds
 } T_AT_CMD_TABLE_ENTRY;
-#endif
 
 /**
  * @brief AT Command State
@@ -126,53 +100,54 @@ typedef struct
 
 /**
  * @brief AT Command Queue Entry
+ *
+ * The cb is bound to THIS command, so queued commands cannot overwrite each
+ * other's completion handler (same rule as the SPI engine's queue node).
  */
 typedef struct t_at_cmd_queue
 {
-    struct t_at_cmd_queue  *p_next;
-    T_ATCMD_TYPE            cmd;
-    char                    param[0];  // Variable length parameter
+    struct t_at_cmd_queue   *p_next;
+    T_ATCMD_TYPE             cmd;
+    app_uart_atcmd_done_cb_t done_cb;
+    void                    *p_ctx;
+    char                     param[0];
 } T_AT_CMD_QUEUE;
 
-/**
- * @brief AT Event Callback
- * @param evt Event type
- * @param p_data Event data (can be NULL)
- * @param len Data length
- */
-typedef void (*app_uart_atcmd_cb_t)(T_AT_EVT_TYPE evt, void *p_data, uint16_t len);
+typedef wifi_at_evt_cb_t app_uart_atcmd_cb_t;
 
 /**
  * @brief Initialize UART AT Command Module
  */
 void app_uart_atcmd_init(void);
 
-/**
- * @brief Register event callback (adds to broadcast dispatch array)
- * @param cb Callback function
- * @return true if registered, false if dispatch table full
- */
+/** Register a listener for unsolicited UART AT events. */
 bool app_uart_atcmd_register_callback(app_uart_atcmd_cb_t cb);
 
 /**
  * @brief Add command to queue
  * @param cmd Command type
  * @param param Command parameter (can be NULL)
+ * @param done_cb Completion callback, or NULL.
+ * @param p_ctx Opaque context passed to done_cb.
  * @return true if success, false if failed
  */
-bool app_uart_atcmd_queue_fill(T_ATCMD_TYPE cmd, const char *param);
+bool app_uart_atcmd_queue_fill(T_ATCMD_TYPE cmd, const char *param,
+                               app_uart_atcmd_done_cb_t done_cb, void *p_ctx);
 
 /**
  * @brief Trigger command send flow
- * Should be called after adding commands to queue
+ * Should be called after adding commands to queue. Only posts
+ * EVENT_UART_CMD_FLOW_CTRL, so it is safe from any context (the response parser
+ * and the timeout cb both call it).
  */
 void app_uart_atcmd_trigger_send_flow(void);
 
 /**
- * @brief Whether an AT command is currently pending (sent, awaiting response).
- * @return true if busy (a response is expected), false if idle
+ * @brief Run the queued-command flow-control step: send the next command if none
+ *        is in flight. Invoked from the WiFi task on EVENT_UART_CMD_FLOW_CTRL.
  */
-bool app_uart_atcmd_is_busy(void);
+void app_uart_atcmd_flow_ctrl_handler(void);
+
 
 /**
  * @brief UART RX data handler
@@ -181,32 +156,11 @@ bool app_uart_atcmd_is_busy(void);
 void app_uart_atcmd_rsp_handler(void);
 
 /**
- * @brief Replace IP address in command string
- */
-int replace_ip_address(const char *cmd_str, const char *new_ip,
-                       char *output, size_t output_size);
-
-/**
  * @brief Demo function
  */
 void app_uart_atcmd_demo(uint8_t *ptr);
 
-/**
- * @brief Business functions from wifi_atcmd.c
- */
-void cmd_list_demo(void);
-void wifi_atcmd_sleep_mode(void);
-void cmd_wifi_set_server(void);
-void cmd_wifi_download_file(void);
-void cmd_wifi_upload_file(char *str);
-void cmd_wifi_upload_file_stop(void);
-void cmd_wifi_set_client(char *str);
 
-/**
- * @brief ATPI port getter/setter (for EVT_WIFI_CONNECT real port)
- */
-void    app_uart_atcmd_set_atpi_port(uint16_t port);
-uint16_t app_uart_atcmd_get_atpi_port(void);
 
 #ifdef __cplusplus
 }

@@ -1,15 +1,15 @@
-version: v1.0.0.21
+version: v1.0.0.22
 product: common
 archives:
 - dir: bin
   archive: bin.zip
-  url: https://github.com/rtkconnectivity/rtl87x3g-zsdk/releases/download/common/v1.0.0.21/bin.zip
-  sha256: afede5fc465a40bd72f52a5066dea1c4ea71dcab17318feceab0959a763c4b07
-  size: 50952426
+  url: https://github.com/rtkconnectivity/rtl87x3g-zsdk/releases/download/common/v1.0.0.22/bin.zip
+  sha256: 515991e394b87c24e9ac2fb1659d5e230dba729cbe9452cff4eda5f509d03499
+  size: 51566777
   files: 241
 - dir: tools
   archive: tools.zip
-  url: https://github.com/rtkconnectivity/rtl87x3g-zsdk/releases/download/common/v1.0.0.21/tools.zip
-  sha256: f98be681ebe9cef1450a4109a8e54341e12d08fd9900cdb6631dd08f9b89a7a4
-  size: 525139576
+  url: https://github.com/rtkconnectivity/rtl87x3g-zsdk/releases/download/common/v1.0.0.22/tools.zip
+  sha256: 5bcb7b8171d5c26c689e88b117296111d3896e4c143cd708233b47cf012a6ea1
+  size: 530845872
   files: 16

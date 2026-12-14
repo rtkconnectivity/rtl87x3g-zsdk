@@ -129,29 +129,16 @@
 	uart3_default:uart3_default {
 		group1 {
 			psels = <RTL87X3G_PSEL(UART3_TX, UART3_TX_PIN, DIR_OUT, DRV_HIGH, PULL_UP)>,
-			<RTL87X3G_PSEL(UART3_RX, UART3_RX_PIN, DIR_IN, DRV_HIGH, PULL_UP)>,
-			<RTL87X3G_PSEL(SW_MODE, UART3_MP_TX_PIN, DIR_OUT, DRV_HIGH, PULL_UP)>,
-			<RTL87X3G_PSEL(SW_MODE, UART3_MP_RX_PIN, DIR_IN, DRV_HIGH, PULL_UP)>;
-		};
-	};
-
-	uart3_mp:uart3_mp {
-		group1 {
-			psels = <RTL87X3G_PSEL(SW_MODE, UART3_TX_PIN, DIR_OUT, DRV_HIGH, PULL_UP)>,
-			<RTL87X3G_PSEL(SW_MODE, UART3_RX_PIN, DIR_IN, DRV_HIGH, PULL_UP)>,
-			<RTL87X3G_PSEL(UART3_TX, UART3_MP_TX_PIN, DIR_OUT, DRV_HIGH, PULL_UP)>,
-			<RTL87X3G_PSEL(UART3_RX, UART3_MP_RX_PIN, DIR_IN, DRV_HIGH, PULL_UP)>;
+			<RTL87X3G_PSEL(UART3_RX, UART3_RX_PIN, DIR_IN, DRV_HIGH, PULL_UP)>;
 		};
 	};
 
 	uart3_sleep:uart3_sleep {
 		group1 {
-			psels = <RTL87X3G_PSEL(SW_MODE, UART3_TX_PIN, DIR_OUT, DRV_HIGH, PULL_UP)>,
-			<RTL87X3G_PSEL(SW_MODE, UART3_MP_TX_PIN, DIR_OUT, DRV_HIGH, PULL_UP)>;
+			psels = <RTL87X3G_PSEL(SW_MODE, UART3_TX_PIN, DIR_OUT, DRV_HIGH, PULL_UP)>;
 		};
 		group2 {
-			psels = <RTL87X3G_PSEL(SW_MODE, UART3_RX_PIN, DIR_IN, DRV_HIGH, PULL_UP)>,
-			<RTL87X3G_PSEL(SW_MODE, UART3_MP_RX_PIN, DIR_IN, DRV_HIGH, PULL_UP)>;
+			psels = <RTL87X3G_PSEL(SW_MODE, UART3_RX_PIN, DIR_IN, DRV_HIGH, PULL_UP)>;
 			wakeup-low;
 		};
 	};
@@ -177,6 +164,10 @@
 };
 
 &sdcard_disk0 {
+	status = "okay";
+};
+
+&emmc_disk0 {
 	status = "okay";
 };
 
@@ -229,10 +220,6 @@
 		uart3 = &uart3;
     };
 
-	zephyr,user {
-		uart3_mp_pin = <&uart3_mp>;
-	};
-
 	/* DTCM addr: 0x20000000~0x20020000, total size: 128KByte.
 	 * The front 46Kbyte was taken by RTK internal.
 	 * If users wants to increase global variables and zephyr static heap,
@@ -241,7 +228,7 @@
 	 * 2. modify heap_dtcm addr label "heap_dtcm: memory@NEW_ADDR"
 	 * 3. modify heap_dtcm reg addr "reg = <NEW_ADDR DT_SIZE_K(NEW_SIZE)>"
 	 * 4. decrease heap_dtcm size value "reg = <NEW_ADDR DT_SIZE_K(NEW_SIZE)>"
-	 * Warning: 
+	 * Warning:
 	 * 1. the dtcm address should NOT modified!
 	 * 2. the dtcm plus heap_dtcm size should NOT exceed 82KByte!
 	 */
@@ -256,14 +243,14 @@
 		};
 	};
 	/* sram addr: 0x20020000~0x20048000, total size: 160KByte.
-	 * call zephyr_code_relocate(FILES xxx.x LOCATION SRAM) at cmakelist could relocate variables on sram. 
+	 * call zephyr_code_relocate(FILES xxx.x LOCATION SRAM) at cmakelist could relocate variables on sram.
 	 * for more information, please refer to https://docs.zephyrproject.org/latest/kernel/code-relocation.html
 	 * If users wants to increase sram size, please follow the steps:
 	 * 1. increase sram size value "reg = <0x20020000 DT_SIZE_K(NEW_SIZE)>"
 	 * 2. modify heap_sram addr label "heap_sram: memory@NEW_ADDR"
 	 * 3. modify heap_sram reg addr "reg = <NEW_ADDR DT_SIZE_K(NEW_SIZE)>"
 	 * 4. decrease heap_sram size value "reg = <NEW_ADDR DT_SIZE_K(NEW_SIZE)>"
-	 * Warning: 
+	 * Warning:
 	 * 1. the sram address should NOT modified!
 	 * 2. the sram plus heap_sram size should NOT exceed 160KByte!
 	 */
@@ -303,6 +290,6 @@
 			reg = <0x20048000 DT_SIZE_K(80)>;
 		};
 	};
-*/	
+*/
 };
 

@@ -16,7 +16,7 @@
  * disables SD idle power-down for the whole read session and close() re-enables
  * it, mirroring wifi_sdio_tx_test.c.
  *
- * Decoupling note: the blast TX task in app_spi_atcmd.c chooses its payload
+ * Decoupling note: the blast TX task in spi_atcmd_bulk.c chooses its payload
  * source at runtime by calling app_spi_sd_source_is_open() - if the higher-level
  * test opened a file, the task streams it; otherwise it falls back to the ramp.
  * That keeps the generic AT engine free of any dependency on the test header.

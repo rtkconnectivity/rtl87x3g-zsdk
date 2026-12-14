@@ -3,6 +3,9 @@ build/
 # in case of using a different build directory
 *build/
 build*/
+# build scripts, not build output
+!script/build/
+!script/rtk_build/
 
 # app post build files
 bin/

@@ -4,1353 +4,124 @@
  * SPDX-License-Identifier: LicenseRef-Realtek-5-Clause
  */
 
+/**
+ * @file  app_spi_atcmd.c
+ * @brief AT-over-SPI command engine: send one command at a time and read its
+ *        reply. Modelled on the UART engine (wifi/app_uart_atcmd.c).
+ * @note  tt DATA traffic is deliberately NOT here but in the data path
+ *        (src/app/app_wifi_data_path.c): no payload byte is read here.
+ *
+ *   payload in                -> spi_atcmd_rcv_cb()
+ *     assemble CRLF lines     -> atcmd_parser_process()
+ *     "OK" / "ERROR:<n>"      -> spi_atcmd_complete_current() -> its done_cb
+ *     data/report rows        -> at_cmd_table[cmd].rsp_func
+ *     lines of no command     -> process_unsolicited_msg() -> notify_at_evt()
+ */
+
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "trace.h"
 #include "app_spi_atcmd.h"
 #include "os_mem.h"
 #include "os_queue.h"
-#include "os_task.h"
-#include "os_msg.h"
-#include "os_sched.h"
 #include "app_timer.h"
-#include "app_util.h"
 #include "app_spi_api.h"
-#include "app_spi_common.h"
-#include "app_spi_sd_source.h"
+#include "app_spi_common.h"  /* the shared SPI RX frame dispatcher */
+#include "spi_atcmd_bulk.h"  /* rx_quiet(): silence the per-line log in a flood */
+#include "wifi_transport.h"  /* WIFI_TRANSPORT_MAX_CBS - the listener limit */
 #include "wifi_8711_app.h"
-#include "spi_file_upload.h"   /* spi_file_upload_on_tcp_rx(), on_sendraw_ok/error() */
-#include "pm.h"              /* pm_cpu_freq_req/clear - boost AHB clock for the blast */
-#include <zephyr/devicetree.h>
-#include <zephyr/kernel.h>   /* k_cycle_get_32() for the TX producer profiler */
 
-/* ---- TX producer (blast) phase profiler -----------------------------------
- * The app-side tp-prof already showed the per-frame budget as hs + hop + xfer
- * + a ~2.6ms "producer gap" that period-minus-the-measured-phases leaves as a
- * black box. That gap is the single-buffer producer serialising the next
- * frame's fill behind the current frame's wire (one SRAM DMA buffer). Split it
- * into the three steps of tp_tx_blast_frame() so we can see WHICH step stalls:
- *   wait  time blocked in tx_wait_free()  (overlaps the in-flight wire)
- *   fill  building the 16K frame          (SD read OR the 0..127 ramp loop)
- *   send  app_spi_master_send_prefilled() (just submits the transfer)
- * Averages print once per SPI_TX_PROFILE_N frames. Set 0 to compile out. */
-#define SPI_TX_PROFILE      0
-#define SPI_TX_PROFILE_N    100
-#if SPI_TX_PROFILE
-static uint32_t s_txp_n, s_txp_wait, s_txp_fill, s_txp_send;
-static inline uint32_t txp_us(uint32_t cyc)
-{
-    return (uint32_t)(((uint64_t)cyc * 1000000u) / CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC);
-}
-#endif
-
-/* payload_len of the ramp frame currently resident in the single SRAM DMA
- * buffer. The 0..127 ramp payload is identical for every full-size frame, so
- * tp_tx_blast_frame() builds it once and reuses the resident buffer on the next
- * same-size frame instead of re-running the ~2.6ms byte-by-byte fill that
- * stalled SCK between frames. Reset to 0 at each blast start (the buffer may
- * have been overwritten by other SPI traffic between blasts). */
-static uint16_t s_blast_built_len;
-
-/* CPU/system-clock boost for the duration of a blast.
- *
- * The SPI1 SCK is sourced from PLL1 (200MHz / div2 = 100MHz, prescaler 2 =>
- * 50MHz) and is independent of the CPU clock. But the GDMA + AHB bus that feed
- * the 32-entry SPI FIFO run on the *system/CPU* clock, which the app pins at
- * 40MHz (F_APP_MULTI_CHANNEL_SUPPORT=0). A full-duplex 50MHz frame needs the
- * DMA to refill TX and drain RX every ~16 bytes; at 40MHz each request->
- * arbitrate->burst round trip costs ~2.35us, and the master auto-stalls SCK
- * (no error flag) until the FIFO is serviced - the ~50% SCK duty cycle seen on
- * the LA (2.35us on / 2.35us off) and the ~2x wire time (5031us vs 2621us
- * ideal). Raising the system clock speeds the AHB/GDMA so the FIFO stays fed.
- *
- * Held via a pm_cpu_freq_req() floor (coexists with DLPS, which is also held
- * off for the blast) and cleared at blast end. This is a per-blast floor - NOT
- * the global clk_mgr normal baseline (clk_modules_normal_freq[CPU], which would
- * run the whole app at this clock and gets overridden by app_main's
- * pm_cpu_freq_set(40) anyway). 200MHz is clk_modules_high_freq[CPU] and the
- * rate ai_record file transfer already uses, so it is a validated CPU point;
- * SCK stays 50MHz (independent PLL1). The pm framework reports the granted
- * clock in `actual` (logged below) in case it is clamped. */
-#define SPI_BLAST_CPU_MHZ   200
-static uint8_t s_blast_cpu_freq_handle;
-
-/* spi_atcmd_flow_ctrl_handler() is deferred onto the dedicated wifi_8711 task
- * (see wifi_8711_app.c) rather than run inline in the caller's context (the SPI
- * RX parse callback / the app-timer callback): app_spi_atcmd_trigger_send_flow()
- * just posts WIFI_8711_EVENT_ATCMD_FLOW_CTRL and the wifi_8711 task runs the
- * handler. The blast TX streaming task (SPI_TCP_TP_TX_TASK, below) still runs on
- * its own low-priority task so a long flood never blocks RX. */
-#define MIN_RSP_LEN         2
-#define MAX_RSP_LEN         1024
-#define ATCMD_RSP_OK        "OK"
-#define ATCMD_RSP_ERR       "ERROR"
+/* The flow-ctrl handler is deferred onto the wifi_8711 task, never run inline in
+ * the SPI RX / timer callback: trigger_send_flow() only posts the event. */
 #define ATCMD_RESEND_CNT    0
 
-/* Debug: dump every frame received from the SPI slave whose payload is shorter
- * than SPI_RX_DUMP_THRESHOLD bytes as a hex ASCII string (set to 0 to disable).
- * Off by default: the throughput test only wants the per-packet count + size,
- * not the payload content (see the "rx pkt #" trace in spi_atcmd_rcv_cb). */
-#ifndef SPI_RX_DUMP_SHORT_FRAME
-#define SPI_RX_DUMP_SHORT_FRAME     0
-#endif
-#define SPI_RX_DUMP_THRESHOLD       128
-#define SPI_RX_DUMP_BYTES_PER_LINE  32
+/* Terminal line of every command, alone on its line: "OK" or "ERROR:<n>" (<n> is
+ * per-command, see AT_ERR_*). Old firmware sends a bare "ERROR" = code 0. */
+#define ATCMD_RSP_OK        "OK"
+#define ATCMD_RSP_ERR       "ERROR"
 
-typedef struct
-{
-    uint8_t     magic[2];   // "AT"
-    uint16_t    len;        // Payload Length
-    uint8_t     payload[];  // Variable length data
-} __attribute__((packed)) spi_frame_hdr_t;
+/* Prefix of an 8711 unsolicited report ("[$]wifi connected"). Belongs to no
+ * command and may arrive while one is in flight. */
+#define ATCMD_UNSOLICITED_PREFIX    "[$]"
 
-/**
- *  @brief SPI frame with FrameType discriminator.
- *
- *  Format: [AT(2)][Len(2)][FrameType(1)][Payload(N-1)][CRC32(4)]
- *
- *  FrameType (first byte of Payload):
- *    0x00 -- AT command response -> atcmd_parser_process()
- *    0x01 -- TCP data frame      -> spi_file_upload_on_tcp_rx()
- *    other -- legacy (no FrameType) -> treated as AT response
- */
-#define SPI_PROTO_MAGIC_0   'A'
-#define SPI_PROTO_MAGIC_1   'T'
-#define SPI_FRAME_HDR_LEN   4  // Magic(2) + Len(2)
-#define SPI_FRAME_CRC_LEN   4  // Checksum(4)
+/* Line-assembly buffer. Frames too big to be an AT line, and inbound data
+ * records, are filtered out before they get here (app_spi_common.c). */
+#define AT_RX_BUF_SIZE      1024
 
-/** @brief FrameType: AT response (goes to AT command parser). */
-#define SPI_FRAMETYPE_AT_RSP       0x00
-/** @brief FrameType: TCP data (goes to spi_file_upload_on_tcp_rx()). */
-#define SPI_FRAMETYPE_TCP_DATA     0x01
-
-/* Per-frame CRC32. The paired SPI slave (ameba atcmd, CHECKSUM disabled) does
- * NOT append a matching checksum, so the master's verify failed on every RX
- * frame (flooding "crc err"). Default OFF: skip the checksum compute on TX and
- * the verify on RX. The 4 CRC bytes stay reserved in the frame layout (so the
- * payload size is unchanged), they are just not filled/checked. Set to 1 only
- * if the slave is built to append a matching checksum_32_spi. */
-#ifndef SPI_FRAME_CRC_EN
-#define SPI_FRAME_CRC_EN    0
-#endif
-
-/* ---- Broadcast dispatch array (replaces single-callback slot) ---------- *
- * Multiple modules (file_trans, spi_file_upload, etc.) can independently
- * register for AT events; notify_at_evt() broadcasts to the whole array. */
-static app_spi_atcmd_cb_t g_at_cb_array[WIFI_TRANSPORT_MAX_CBS] = {NULL};
-static uint8_t            g_at_cb_count = 0;
-
-/* downlink RX byte tap: when enabled, every valid received frame's payload
- * length is accumulated (see app_spi_atcmd_rx_bytes_* / spi_atcmd_rcv_cb). */
-static volatile bool     s_rx_count_en      = false;
-static volatile uint32_t s_rx_payload_bytes = 0;
-/* downlink packet counter: incremented for every valid frame received from the
- * slave. Reset at app_spi_atcmd_rx_bytes_start() so numbering restarts per
- * downlink test. Printed per frame (pkt # + size) in place of the payload
- * content, so a gap in the sequence flags a dropped/garbled SPI frame. */
-static volatile uint32_t s_rx_frame_cnt     = 0;
+/* Bytes of it the assembler may fill: the last one is kept for the NUL that
+ * terminates a tail line arriving without its newline (atcmd_parser_process). */
+#define AT_RX_FILL_MAX      (AT_RX_BUF_SIZE - 1)
 
 typedef enum
 {
     UART_ATCMD_RESEND_TIMER           = 0x00,
 } T_UART_ATCMD_TIMER;
 
-T_AT_CMD    at_cmd_t = {.cur_cmd = ATCMD_NUM, .resend_cnt = 0, .rx_cnt = 0};
-T_OS_QUEUE  at_cmd_queue;
+static T_SPI_ATCMD_TYPE s_cur_cmd = ATCMD_NUM;
+static uint8_t          s_resend_cnt = 0;
+/* static, like the UART engine's: the two engines define a same-named queue and
+ * only one is compiled, but an external name stays a link-time trap. */
+static T_OS_QUEUE       at_cmd_queue;
 static uint8_t atcmd_timer_id = 0;
 static uint8_t timer_handle_atcmd_resend = 0;
 
-static void process_unsolicited_msg(char *p_param, uint16_t len);
-static bool cmd_send(T_ATCMD_TYPE cmd, const char *cmd_str);
-static void atcmd_parser_process(void);
+/* Broadcast dispatch: ONLY for events owned by no command, hence with no done_cb
+ * to ride on (boot banner, spontaneous disconnect, re-DHCP, async reports).
+ * A command's own verdict/error/IP goes to ITS done_cb instead. */
+static app_spi_atcmd_cb_t g_at_cb_array[WIFI_TRANSPORT_MAX_CBS] = {NULL};
+static uint8_t            g_at_cb_count = 0;
+
+/* Line assembly: frame payloads accumulate here until a CRLF turns them into
+ * lines. A payload may end mid-line, so this must persist across frames. */
+static uint8_t  s_rx_buf[AT_RX_BUF_SIZE];
+static uint16_t s_rx_cnt;
+
+/* What the in-flight command reported before its OK; cleared when one starts. */
+static T_AT_CMD_RESULT  s_cmd_result;
+static T_SPI_ATCMD_TYPE s_result_cmd = ATCMD_NUM;
+
+/* Installed by the data path: the pre-line look at the RX bytes (tt markers)
+ * and the notification that the in-flight command's loop has closed. */
+static app_spi_atcmd_raw_rx_cb_t    s_raw_rx_hook  = NULL;
+static app_spi_atcmd_cmd_close_cb_t s_cmd_close_cb = NULL;
+
+/* The in-flight command's data-phase payload, read by the data path when the
+ * module's ">>>" prompt arrives. NULL for a single-phase command. */
+static const uint8_t *s_dataph_data = NULL;
+static uint16_t       s_dataph_len  = 0;
+
+static bool cmd_send(T_SPI_ATCMD_TYPE cmd, const char *cmd_str);
+static void spi_atcmd_complete_current(const T_AT_CMD_RESULT *p_result);
 static void notify_at_evt(T_AT_EVT_TYPE evt, uint8_t *p_data, uint16_t len);
+static void process_unsolicited_msg(char *p_param, uint16_t len);
 
-static bool rsp_WLCONN(char *p_param);
-static bool rsp_WLDISCONN(char *p_param);
-static bool rsp_RAW(char *p_param);
-static bool rsp_SENDRAW(char *p_param);
+static T_AT_CMD_RSP_RESULT rsp_status(char *p_param);
+static T_AT_CMD_RSP_RESULT rsp_WLCONN(char *p_param);
+static T_AT_CMD_RSP_RESULT rsp_WLDISCONN(char *p_param);
+static T_AT_CMD_RSP_RESULT rsp_SKTSTATE(char *p_param);
 
-/* --- AT+SKTSENDRAW transparent (raw) two-phase send state --- */
-typedef enum
+/** @brief One row per AT command: text, shape, and how its reply is read.
+ *         rsp_func sees every line, terminal one included (same as UART).
+ *  @note  static: the UART engine has a same-named table.
+ *
+ * p_rsp is NULL on every row: the 8711 answers a bare "OK", with no "[CMD]"
+ * prefix to match on. Commands with no data rows of their own share rsp_status. */
+static const T_AT_CMD_TABLE_ENTRY at_cmd_table[ATCMD_NUM] =
 {
-    SENDRAW_IDLE = 0,
-    SENDRAW_WAIT_PROMPT,    /* command sent, waiting for the ">>>" prompt  */
-    SENDRAW_WAIT_OK,        /* raw data frame sent, waiting for "OK"       */
-} T_SENDRAW_PHASE;
-
-static const uint8_t *s_sendraw_data  = NULL;   /* payload pushed after ">>>" */
-static uint16_t       s_sendraw_len   = 0;
-static uint8_t        s_sendraw_phase = SENDRAW_IDLE;
-/** @brief When true, the next AT+SKTSENDRAW ">>>" hands the file-upload bulk
- *         push to the dedicated TX task (spi_file_upload_bulk_push) instead of
- *         pushing a single frame inline via send_raw_frame(). Set by
- *         app_spi_atcmd_set_bulk_mode(), consumed (cleared) inside the >>>
- *         handler. Offloading to the TX task is required: running the bulk push
- *         inline would block the parser (which holds an RX ping-pong slot) and
- *         deadlock the full-duplex SPI ring. */
-static bool           s_sendraw_bulk_mode = false;
-static bool send_raw_frame(const uint8_t *data, uint16_t len);
-
-#if SPI_TCP_TP_TX_TASK
-/* --- SPI+TCP "blast" streaming-send state + dedicated TX task ------------ *
- * When app_spi_atcmd_sendraw_stream() is used, the data phase of SKTSENDRAW is
- * NOT pushed inline from the parser (which runs on the APP task); instead the
- * ">>>" prompt handler posts a message to s_tp_tx_queue and the dedicated TX
- * task (s_tp_tx_task) generates and pushes the whole <total> payload. */
-typedef struct
-{
-    uint32_t total_bytes;   /* number of payload bytes to blast to the slave */
-    bool     upload_bulk;   /* true: run spi_file_upload_bulk_push() instead of
-                             * the ramp/SD blast. Routes the file-upload bulk
-                             * push onto this dedicated TX task so it does NOT run
-                             * inline in the ">>>" parser (which holds an RX slot
-                             * and would deadlock the full-duplex SPI ring). */
-} T_TP_TX_MSG;
-
-#define TP_TX_QUEUE_DEPTH       2
-#define TP_TX_TASK_STACK_SIZE   2048
-#define TP_TX_TASK_PRIORITY     1   /* < APP task (2/3) so APP preempts to drain RX */
-
-static void  *s_tp_tx_task    = NULL;
-static void  *s_tp_tx_queue   = NULL;
-static volatile bool     s_sendraw_stream = false;   /* this SENDRAW is a blast */
-static volatile uint32_t s_stream_total   = 0;       /* total payload bytes     */
-
-/* The blast no longer keeps its own staging frame. It builds each frame straight
- * into the SPI master's single SRAM DMA buffer (app_spi_master_tx_dma_buf()) via
- * the zero-copy prefill path, gated by app_spi_master_tx_wait_free(). This drops
- * the previous 3x-per-frame PSRAM traffic (fill s_tp_tx_frame -> copy into the TX
- * ring -> copy ring into tx_dma_buf) down to a single direct fill, which was the
- * dominant per-frame cost capping the uplink at ~9Mbps. */
-#endif /* SPI_TCP_TP_TX_TASK */
-
-const T_AT_CMD_TABLE_ENTRY at_cmd_table[ATCMD_NUM] =
-{
-    {"AT+WLCONN=", rsp_WLCONN, 20000},
-    {"AT+WLDISCONN", rsp_WLDISCONN, 10000},
-    {"", rsp_RAW, 10000},
-    {"", rsp_SENDRAW, 10000},
+    [ATCMD_WLCONN]    = {"AT+WLCONN=",     NULL, 20000, true, false, rsp_WLCONN},
+    [ATCMD_WLDISCONN] = {"AT+WLDISCONN",   NULL, 10000, true, false, rsp_WLDISCONN},
+    [ATCMD_SKTCFG]    = {"AT+SKTCFG=",     NULL, 10000, true, false, rsp_status},
+    [ATCMD_SKTSERVER] = {"AT+SKTSERVER=",  NULL, 10000, true, false, rsp_status},
+    [ATCMD_SKTCLIENT] = {"AT+SKTCLIENT=",  NULL, 15000, true, false, rsp_status},
+    [ATCMD_SKTSTATE]  = {"AT+SKTSTATE",    NULL, 10000, true, false, rsp_SKTSTATE},
+    [ATCMD_SKTDEL]    = {"AT+SKTDEL=",     NULL,  5000, true, false, rsp_status},
+    [ATCMD_SENDRAW]   = {"AT+SKTSENDRAW=", NULL, 10000, true, true,  rsp_status},
 };
 
-static void *spi_atcmd_queue_peek(int offset)
-{
-    void *cmd_queue_pkt = os_queue_peek(&at_cmd_queue, offset);
-    return cmd_queue_pkt;
-}
-
-static void spi_atcmd_queue_flush(uint16_t cnt)
-{
-    T_AT_CMD_QUEUE *cmd_queue_pkt;
-    APP_PRINT_TRACE1("[wifi] uart atcmd queue flush: %d", cnt);
-    if (cnt > at_cmd_queue.count)
-    {
-        cnt = at_cmd_queue.count;
-    }
-    for (uint16_t i = 0; i < cnt; i++)
-    {
-        cmd_queue_pkt = os_queue_out(&at_cmd_queue);
-        os_mem_free(cmd_queue_pkt);
-    }
-}
-
-/* Only referenced when SPI_FRAME_CRC_EN; keep it defined either way so toggling
- * the macro needs no other edit, and silence the unused warning when CRC is off. */
-__attribute__((unused))
-static uint32_t checksum_32_spi(uint32_t start_value, uint8_t *data, int len)
-{
-    uint32_t checksum32 = start_value;
-    uint16_t data16 = 0;
-    int i;
-
-    for (i = 0; i < (len / 2 * 2); i += 2)
-    {
-        data16 = (data[i] << 8) | data[i + 1];
-        checksum32 += data16;
-    }
-
-    if (len % 2)
-    {
-        data16 = data[len - 1] << 8;
-        checksum32 += data16;
-    }
-
-    return checksum32;
-}
-
-void app_spi_atcmd_trigger_send_flow(void)
-{
-    /* Defer onto the dedicated wifi_8711 task; the handler must not run in the
-     * SPI RX parse / app-timer callback context. */
-    T_WIFI_8711_MSG msg = {.event = WIFI_8711_EVENT_ATCMD_FLOW_CTRL, .buf = NULL};
-    if (!app_send_msg_to_wifi_8711_task(&msg))
-    {
-        APP_PRINT_ERROR0("[wifi] atcmd flow msg send fail !");
-    }
-}
-
-#if SPI_RX_DUMP_SHORT_FRAME
-/**
- * @brief Dump a received payload as a hex ASCII string, e.g. "41 54 0d 0a".
- *        Chunked at SPI_RX_DUMP_BYTES_PER_LINE so each trace line stays within
- *        the trace message limit (MAX_LOG_MESSAGE_LEN, 252).
- */
-static void spi_rx_dump_ascii(const uint8_t *data, uint16_t len)
-{
-    char hexline[SPI_RX_DUMP_BYTES_PER_LINE * 3 + 1];
-    char txtline[SPI_RX_DUMP_BYTES_PER_LINE + 1];
-
-    for (uint16_t off = 0; off < len; off += SPI_RX_DUMP_BYTES_PER_LINE)
-    {
-        uint16_t n = len - off;
-        if (n > SPI_RX_DUMP_BYTES_PER_LINE) { n = SPI_RX_DUMP_BYTES_PER_LINE; }
-
-        int pos = 0;
-        for (uint16_t i = 0; i < n; i++)
-        {
-            uint8_t c = data[off + i];
-            pos += snprintf(&hexline[pos], sizeof(hexline) - pos, "%02x ", c);
-            /* printable ASCII as-is, everything else as '.' */
-            txtline[i] = (c >= 0x20 && c <= 0x7e) ? (char)c : '.';
-        }
-        txtline[n] = '\0';
-        APP_PRINT_INFO3("[wifi] spi rx hex (%d/%d): %s", off, len, TRACE_STRING(hexline));
-        APP_PRINT_INFO3("[wifi] spi rx txt (%d/%d): %s", off, len, TRACE_STRING(txtline));
-    }
-}
-#endif /* SPI_RX_DUMP_SHORT_FRAME */
-
-/**
- * @brief Parse SPI RX data
- *        Format: [AT(2)][Len(2)][Data(N)][CRC32(4)]...[Padding]
- */
-static void spi_atcmd_rcv_cb(uint8_t *p_data, uint16_t data_len)
-{
-    spi_frame_hdr_t *hdr;
-    uint16_t payload_len;
-#if SPI_FRAME_CRC_EN
-    uint32_t cal_crc, rcv_crc;
-#endif
-
-    if (p_data == NULL || data_len < (SPI_FRAME_HDR_LEN + SPI_FRAME_CRC_LEN))
-    {
-        return;
-    }
-
-    hdr = (spi_frame_hdr_t *)p_data;
-
-    // 1. Verify Magic Number "AT"
-    if (hdr->magic[0] != SPI_PROTO_MAGIC_0  || hdr->magic[1] != SPI_PROTO_MAGIC_1)
-    {
-        return;
-    }
-
-    // 2. Get Payload Len
-    payload_len = hdr->len;
-
-    // 3. Boundary Check
-    if (SPI_FRAME_HDR_LEN + payload_len + SPI_FRAME_CRC_LEN > data_len)
-    {
-        APP_PRINT_ERROR2("[wifi] spi_atcmd_rcv_cb: req %d, act %d",
-                         SPI_FRAME_HDR_LEN + payload_len + SPI_FRAME_CRC_LEN, data_len);
-        return;
-    }
-    // APP_PRINT_INFO2("[wifi] spi_atcmd_rcv_cb: len %d, %b", payload_len,
-    //                 TRACE_BINARY(SPI_FRAME_HDR_LEN + payload_len + SPI_FRAME_CRC_LEN, p_data));
-    // 4. Checksum
-#if SPI_FRAME_CRC_EN
-    cal_crc = checksum_32_spi(0, p_data, SPI_FRAME_HDR_LEN + payload_len);
-    memcpy(&rcv_crc, &p_data[SPI_FRAME_HDR_LEN + payload_len], 4);
-    if (cal_crc != rcv_crc)
-    {
-        APP_PRINT_ERROR0("[wifi] spi_atcmd_rcv_cb: crc err");
-        return;
-    }
-#endif
-
-    /* 4b. Classify the frame by NATURE, not by the measurement window. A bulk
-     *     downlink data frame is (a) any frame while the throughput test window is
-     *     open, OR (b) any frame too big to be a single AT line (> rx_buf). Such a
-     *     frame carries raw TCP payload (no newline): we trace it as "pkt #N,
-     *     size" and RETURN - it must never reach the AT line parser, which would
-     *     only overflow rx_buf and leak the raw bytes to the log as content. This
-     *     is why downlink data kept printing as "[wifi] << <rawdata>" after the
-     *     10s window closed: the window gate turned off while data still flowed.
-     *     Small frames outside the window are AT status/responses and fall through
-     *     to wifi_at_response_handler, so the slave's boot/link status stays
-     *     visible. s_rx_payload_bytes is still only accumulated inside the window
-     *     so the throughput math is unaffected. */
-    bool is_bulk_data = s_rx_count_en || (payload_len > sizeof(at_cmd_t.rx_buf));
-    if (is_bulk_data)
-    {
-        if (s_rx_count_en) { s_rx_payload_bytes += payload_len; }
-        s_rx_frame_cnt++;
-        APP_PRINT_INFO2("[wifi] rx pkt #%u, size=%u", s_rx_frame_cnt, payload_len);
-        return;
-    }
-
-    // 4c. FrameType-based routing: first byte of payload discriminates
-    //     AT responses (0x00) from TCP data frames (0x01).
-    //     Legacy frames without a FrameType byte fall through to AT parser.
-    if (payload_len >= 1)
-    {
-        uint8_t frametype = hdr->payload[0];
-
-        if (frametype == SPI_FRAMETYPE_TCP_DATA)
-        {
-            /* TCP data frame: forward remaining payload to file upload.
-             * payload[1..payload_len-1] is the [0xAA][Seq][Len][Cmd_ID] frame. */
-            uint16_t data_len = (payload_len > 0) ? (uint16_t)(payload_len - 1) : 0;
-            if (data_len > 0)
-            {
-                spi_file_upload_on_tcp_rx(&hdr->payload[1], data_len);
-            }
-            return;  /* consumed, skip AT parser */
-        }
-        /* Legacy [$][SKT][DATA] text format fallback -- some 8711 atcmd firmware
-         * versions emit inbound TCP data wrapped in:
-         *     [$][SKT][DATA][link_id][len]:<binary>\r\n
-         * instead of the binary FrameType=0x01 frame.  Scan the full payload
-         * (not just the start) because a single SPI frame may batch SKT EVENT
-         * and SKT DATA lines together.
-         *
-         * Extract the <binary> payload and hand it to spi_file_upload_on_tcp_rx()
-         * so the same [0xAA][Seq][Len][Cmd_ID] protocol codepath is shared.
-         * This MUST be done here, BEFORE the data hits the AT line parser:
-         * binary payload may contain 0x0A ('\n') bytes and the parser splits
-         * on '\n', which would truncate the binary data and skip the upload. */
-        {
-            const uint8_t *const payload_end = hdr->payload + payload_len;
-            const uint8_t *scan = hdr->payload;
-
-            while (scan + 14 <= payload_end)
-            {
-                /* Look for the pattern "[$][SKT][DATA]" at any offset */
-                if (scan[0] == '[' && scan[1] == '$' && scan[2] == ']' &&
-                    memcmp(scan + 3, "[SKT][DATA]", 11) == 0)
-                {
-                    uint16_t pos = (uint16_t)(scan - hdr->payload) + 14;
-
-                    /* Skip [link_id] -- scan to ']' */
-                    while (pos < payload_len && hdr->payload[pos] != ']') { pos++; }
-                    if (pos >= payload_len) { break; }
-                    pos++; /* skip ']' */
-
-                    /* Parse [len] -- expect '[' then digits then ']' */
-                    if (pos >= payload_len || hdr->payload[pos] != '[') { break; }
-                    pos++; /* skip '[' */
-
-                    uint16_t expected = 0;
-                    while (pos < payload_len &&
-                           hdr->payload[pos] >= '0' && hdr->payload[pos] <= '9')
-                    {
-                        expected = expected * 10 + (uint16_t)(hdr->payload[pos] - '0');
-                        pos++;
-                    }
-                    if (pos >= payload_len || hdr->payload[pos] != ']') { break; }
-                    pos++; /* skip ']' */
-
-                    /* Expect ':' */
-                    if (pos >= payload_len || hdr->payload[pos] != ':') { break; }
-                    pos++; /* skip ':' -- now at binary payload */
-
-                    /* Clamp expected length to available bytes in this frame */
-                    uint16_t avail    = payload_len - pos;
-                    uint16_t copy_len = (expected < avail) ? expected : avail;
-
-                    if (copy_len > 0)
-                    {
-                        APP_PRINT_INFO2("[wifi] legacy [$][SKT][DATA] at %d len=%d -> on_tcp_rx",
-                                        (uint16_t)(scan - hdr->payload), copy_len);
-                        spi_file_upload_on_tcp_rx(&hdr->payload[pos], copy_len);
-                    }
-
-                    /* Skip over this SKT DATA entry and continue scanning */
-                    pos += copy_len;
-                    scan = hdr->payload + pos;
-                    continue;
-                }
-                scan++;
-            }
-        }
-
-        /* FrameType == 0x00 or any other legacy text: fall through to
-         * the existing AT response line-parsing below.  The AT engine
-         * uses text-based matching (OK / ERROR / "wifi got ip" etc.) so
-         * old firmware that does not set FrameType still works. */
-    }
-
-    // 4d. Short-frame debug: print payload (< 128 B) as a hex ASCII string.
-#if SPI_RX_DUMP_SHORT_FRAME
-    if (payload_len > 0 && payload_len < SPI_RX_DUMP_THRESHOLD)
-    {
-        spi_rx_dump_ascii(hdr->payload, payload_len);
-    }
-#endif
-
-    // 5. Copy Payload to rx_buf
-    if (payload_len > 0)
-    {
-        // Check Free Size
-        if (at_cmd_t.rx_cnt + payload_len > sizeof(at_cmd_t.rx_buf))
-        {
-            APP_PRINT_ERROR2("[wifi] at rx buf full! cur:%d, add:%d", at_cmd_t.rx_cnt, payload_len);
-            at_cmd_t.rx_cnt = 0; // TODO: Reset?
-        }
-
-        /* Clamp to the space left in rx_buf. A single downlink frame can carry up
-         * to SPI_XMIT_SIZE-8 (~16K) payload bytes - far more than rx_buf (1024) -
-         * so copying payload_len unconditionally overflowed the buffer and
-         * corrupted adjacent globals (spinlock assert / reboot). The byte tap
-         * above already counted the full payload for the throughput test; any
-         * bytes past the buffer are dropped for line parsing. */
-        uint16_t copy_len = payload_len;
-        if (copy_len > sizeof(at_cmd_t.rx_buf) - at_cmd_t.rx_cnt)
-        {
-            copy_len = sizeof(at_cmd_t.rx_buf) - at_cmd_t.rx_cnt;
-        }
-
-        // Copy Payload
-        memcpy(at_cmd_t.rx_buf + at_cmd_t.rx_cnt, hdr->payload, copy_len);
-        at_cmd_t.rx_cnt += copy_len;
-
-        // 6. Trigger Process
-        atcmd_parser_process();
-    }
-}
-
-static void wifi_at_response_handler(uint8_t *p_data, uint16_t len)
-{
-    /* Print the slave's status/response line during boot and link-establishment
-     * so the master log shows what the SPI slave reports (WiFi/BT connect state,
-     * OK/ERROR, IP, SKT rows, ...). It is suppressed ONLY while the downlink
-     * throughput test is running (s_rx_count_en), where each line is the raw data
-     * flood; there the per-packet count + size is traced in spi_atcmd_rcv_cb. */
-    if (!s_rx_count_en)
-    {
-        APP_PRINT_INFO1("[wifi] << %s", TRACE_STRING(p_data));
-    }
-
-    bool is_command_finished = false;
-
-    if (strstr((char *)p_data, ATCMD_RSP_OK) ||
-        strstr((char *)p_data, ATCMD_RSP_ERR))
-    {
-        is_command_finished = true;
-    }
-
-    if (at_cmd_t.cur_cmd < ATCMD_NUM)
-    {
-        if (at_cmd_table[at_cmd_t.cur_cmd].rsp_func)
-        {
-            at_cmd_table[at_cmd_t.cur_cmd].rsp_func((char *)p_data);
-        }
-    }
-    else
-    {
-        process_unsolicited_msg((char *)p_data, len);
-    }
-
-    if (is_command_finished && at_cmd_t.cur_cmd < ATCMD_NUM)
-    {
-        APP_PRINT_INFO0("[wifi] CMD Finished, Trigger Next");
-
-        app_stop_timer(&timer_handle_atcmd_resend);
-
-        spi_atcmd_queue_flush(1);
-
-        at_cmd_t.cur_cmd = ATCMD_NUM;
-        at_cmd_t.resend_cnt = 0;
-
-        app_spi_atcmd_trigger_send_flow();
-    }
-}
-
-/**
- * @brief AT Parser
- */
-static void atcmd_parser_process(void)
-{
-    if (at_cmd_t.rx_cnt == 0) { return; }
-
-    /* AT+SKTSENDRAW phase 1: the ">>>" prompt may arrive without a trailing
-     * CRLF, so scan for it directly. Once seen, consume it and push the raw
-     * data frame; then fall through so any later OK/ERROR line is parsed. */
-    if (at_cmd_t.cur_cmd == ATCMD_SENDRAW && s_sendraw_phase == SENDRAW_WAIT_PROMPT)
-    {
-        for (uint16_t k = 0; k + 3 <= at_cmd_t.rx_cnt; k++)
-        {
-            if (at_cmd_t.rx_buf[k] == '>' && at_cmd_t.rx_buf[k + 1] == '>' &&
-                at_cmd_t.rx_buf[k + 2] == '>')
-            {
-                uint16_t consumed = k + 3;
-                uint16_t remain   = at_cmd_t.rx_cnt - consumed;
-                if (remain > 0)
-                {
-                    memmove(at_cmd_t.rx_buf, &at_cmd_t.rx_buf[consumed], remain);
-                }
-                at_cmd_t.rx_cnt = remain;
-                s_sendraw_phase = SENDRAW_WAIT_OK;
-                APP_PRINT_INFO2("[wifi] SENDRAW '>>>' prompt seen (stream=%d, total=%u)",
-                                s_sendraw_stream, s_stream_total);
-#if SPI_TCP_TP_TX_TASK
-                if (s_sendraw_stream || s_sendraw_bulk_mode)
-                {
-                    /* Both the tp_test blast (s_sendraw_stream) and the file-upload
-                     * bulk push (s_sendraw_bulk_mode) can run far longer than the
-                     * default SENDRAW timeout (10 s); restart the resend/timeout
-                     * guard with a generous window (30 s base + ~0.5 Mbps floor for
-                     * the payload) so it is not torn down mid-stream, which would
-                     * make us miss the terminal "OK". */
-                    uint32_t stream_to_ms = 30000u + (s_stream_total >> 6);
-                    app_start_timer(&timer_handle_atcmd_resend, "atcmd timer",
-                                    atcmd_timer_id, UART_ATCMD_RESEND_TIMER, 0,
-                                    false, stream_to_ms);
-
-                    bool is_upload = s_sendraw_bulk_mode;
-                    s_sendraw_bulk_mode = false;
-
-                    /* Hand the long push to the dedicated TX task so this
-                     * (wifi/APP-task) parser context returns IMMEDIATELY: the
-                     * ">>>" is an RX frame, so this context holds an RX ping-pong
-                     * slot until it returns. The full-duplex SPI ring can only
-                     * trigger the next TX once an RX slot is free, so pushing the
-                     * whole file inline here fills the ring, then spins waiting
-                     * for an RX slot that this same blocked parser is holding
-                     * -> deadlock (the SPI msg pump on this task also stalls).
-                     * Offloading to the low-priority TX task keeps this task free
-                     * to drain RX and cycle slots. */
-                    T_TP_TX_MSG msg = {.total_bytes = s_stream_total,
-                                       .upload_bulk = is_upload
-                                      };
-                    if (s_tp_tx_queue == NULL ||
-                        os_msg_send(s_tp_tx_queue, &msg, 0) == false)
-                    {
-                        APP_PRINT_ERROR0("[wifi] sendraw: post to TX task fail");
-                    }
-                    else
-                    {
-                        APP_PRINT_INFO2("[wifi] sendraw: handed %u bytes to TX task (upload=%d)",
-                                        s_stream_total, is_upload);
-                    }
-                }
-                else
-#endif /* SPI_TCP_TP_TX_TASK */
-                {
-                    /* single small frame (e.g. START/END EVT): safe inline */
-                    send_raw_frame(s_sendraw_data, s_sendraw_len);
-                }
-                break;
-            }
-        }
-    }
-
-    uint16_t processed_len = 0;
-    uint16_t start_idx = 0;
-    uint16_t i;
-
-    for (i = 0; i < at_cmd_t.rx_cnt; i++)
-    {
-        // 1. Find tail
-        if (at_cmd_t.rx_buf[i] == '\n')
-        {
-            uint16_t end_idx = i;
-            if (end_idx > 0 && at_cmd_t.rx_buf[end_idx - 1] == '\r')
-            {
-                end_idx--;
-            }
-
-            uint16_t line_len = end_idx - start_idx;
-
-            // 2. extract
-            if (line_len > 0)
-            {
-                // +1 for null terminator
-                uint8_t *p_line = malloc(line_len + 1);
-                if (p_line)
-                {
-                    memcpy(p_line, &at_cmd_t.rx_buf[start_idx], line_len);
-                    p_line[line_len] = '\0';
-
-                    // APP_PRINT_INFO1("[wifi] atcmd_parser_process: %s", TRACE_STRING(p_line));
-                    wifi_at_response_handler(p_line, line_len);
-
-                    os_mem_free(p_line);
-                }
-            }
-
-            // update legnth(including \r\n)
-            processed_len = i + 1;
-            start_idx = processed_len;
-        }
-    }
-
-    // 3. Move unhandled data to header
-    if (processed_len > 0)
-    {
-        uint16_t remain_len = at_cmd_t.rx_cnt - processed_len;
-        if (remain_len > 0)
-        {
-            memmove(at_cmd_t.rx_buf, &at_cmd_t.rx_buf[processed_len], remain_len);
-        }
-        at_cmd_t.rx_cnt = remain_len;
-    }
-
-    // 4. Overflow handler
-    if (at_cmd_t.rx_cnt >= sizeof(at_cmd_t.rx_buf))
-    {
-        APP_PRINT_WARN0("[wifi] RX Buf Full without newline, clear!");
-        at_cmd_t.rx_cnt = 0;
-    }
-}
-
-
-void spi_atcmd_flow_ctrl_handler(void)
-{
-    if (at_cmd_t.cur_cmd != ATCMD_NUM)
-    {
-        APP_PRINT_INFO1("[wifi] busy, cur cmd=0x%x", at_cmd_t.cur_cmd);
-        return;
-    }
-
-    T_AT_CMD_QUEUE *cmd_queue_pkt = (T_AT_CMD_QUEUE *)spi_atcmd_queue_peek(0);
-    if (cmd_queue_pkt)
-    {
-        if (cmd_queue_pkt->cmd >= ATCMD_NUM)
-        {
-            spi_atcmd_queue_flush(1);
-            return;
-        }
-
-        APP_PRINT_INFO1("[wifi] sending cmd type: %d", cmd_queue_pkt->cmd);
-
-        cmd_send(cmd_queue_pkt->cmd, cmd_queue_pkt->param);
-
-        at_cmd_t.cur_cmd = cmd_queue_pkt->cmd;
-        at_cmd_t.resend_cnt = 0;
-        app_start_timer(&timer_handle_atcmd_resend, "atcmd timer",
-                        atcmd_timer_id, UART_ATCMD_RESEND_TIMER, 0, false, at_cmd_table[at_cmd_t.cur_cmd].timeout_ms);
-    }
-}
-
-/**
- * @brief Send AT Cmd
- */
-static bool cmd_send(T_ATCMD_TYPE cmd, const char *cmd_str)
-{
-    if (cmd_str == NULL) { return false; }
-
-    if (cmd == ATCMD_SENDRAW)
-    {
-        /* phase 1: the command line below makes the slave answer ">>>" */
-        s_sendraw_phase = SENDRAW_WAIT_PROMPT;
-    }
-
-    uint16_t raw_data_len = strlen(at_cmd_table[cmd].p_cmd) + strlen(cmd_str);
-    uint16_t packet_len = SPI_FRAME_HDR_LEN + raw_data_len + SPI_FRAME_CRC_LEN;
-
-    uint8_t *send_buf = (uint8_t *)malloc(packet_len);
-    if (send_buf == NULL)
-    {
-        APP_PRINT_ERROR0("Send Malloc Fail");
-        return false;
-    }
-
-    send_buf[0] = SPI_PROTO_MAGIC_0;
-    send_buf[1] = SPI_PROTO_MAGIC_1;
-    send_buf[2] = raw_data_len & 0xFF;        // Len Low
-    send_buf[3] = (raw_data_len >> 8) & 0xFF; // Len High
-    memcpy(&send_buf[SPI_FRAME_HDR_LEN], at_cmd_table[cmd].p_cmd, strlen(at_cmd_table[cmd].p_cmd));
-    memcpy(&send_buf[SPI_FRAME_HDR_LEN + strlen(at_cmd_table[cmd].p_cmd)], cmd_str, strlen(cmd_str));
-#if SPI_FRAME_CRC_EN
-    uint32_t crc = checksum_32_spi(0, send_buf, SPI_FRAME_HDR_LEN + raw_data_len);
-    memcpy(&send_buf[packet_len - 4], &crc, 4);
-#endif
-
-    uint8_t ret = app_spi_master_send_raw_data(send_buf, packet_len);
-
-    os_mem_free(send_buf);
-
-    if (ret != 0)
-    {
-        APP_PRINT_ERROR1("SPI Hardware Send Fail: %d", ret);
-        return false;
-    }
-
-    return true;
-}
-
-//**************************Parse Specific AT EVT***************************//
-
-/**
- * @brief parse ip address from str
- */
-static void process_got_ip_event(char *p_str)
-{
-    T_AT_IP_ADDR ip_data = {0};
-    int ip[4] = {0};
-
-    char *p_start = strchr(p_str, '"');
-
-    if (p_start != NULL)
-    {
-        p_start++;
-
-        if (sscanf(p_start, "%d.%d.%d.%d", &ip[0], &ip[1], &ip[2], &ip[3]) == 4)
-        {
-            ip_data.octets[0] = (uint8_t)ip[0];
-            ip_data.octets[1] = (uint8_t)ip[1];
-            ip_data.octets[2] = (uint8_t)ip[2];
-            ip_data.octets[3] = (uint8_t)ip[3];
-
-            APP_PRINT_INFO4("[wifi] process_got_ip_event: IP %d.%d.%d.%d",
-                            ip_data.octets[0], ip_data.octets[1],
-                            ip_data.octets[2], ip_data.octets[3]);
-
-            notify_at_evt(AT_EVT_WIFI_GOT_IP, (uint8_t *)&ip_data, sizeof(T_AT_IP_ADDR));
-            return;
-        }
-    }
-
-    APP_PRINT_WARN1("[wifi] process_got_ip_event: Parse IP Failed: %s", TRACE_STRING(p_str));
-}
-
-static void process_ok_event(void)
-{
-    uint8_t state = AT_CMD_RSP_STATE_OK;
-    notify_at_evt(AT_EVT_CMD_RESPONSE, (uint8_t *)&state, sizeof(state));
-}
-
-static void process_error_event(void)
-{
-    uint8_t state = AT_CMD_RSP_STATE_ERROR;
-    notify_at_evt(AT_EVT_CMD_RESPONSE, (uint8_t *)&state, sizeof(state));
-}
-
-static void process_unsolicited_msg(char *p_param, uint16_t len)
-{
-    if (strstr(p_param, "ATCMD READY"))
-    {
-        /* 8711 boot banner. The module finished booting and its AT engine can
-         * now accept commands over SPI. This is the real go-signal for the first
-         * AT+WLCONN (the connect path used to blind-wait ~2s, which raced the
-         * ~7s cold boot and dropped the command). Surface it as a dedicated event
-         * so the connect state machine can fire AT+WLCONN exactly on ready. */
-        APP_PRINT_INFO0("[wifi] module boot banner: ATCMD READY");
-        notify_at_evt(AT_EVT_MODULE_READY, NULL, 0);
-    }
-    else if (strstr(p_param, "wifi got ip"))
-    {
-        process_got_ip_event(p_param);
-    }
-    else if (strstr((char *)p_param, "wifi connected"))
-    {
-        notify_at_evt(AT_EVT_WIFI_CONNECTED, NULL, 0);
-    }
-    else if (strstr((char *)p_param, "wifi disconnected"))
-    {
-        notify_at_evt(AT_EVT_WIFI_DISCONNECTED, NULL, 0);
-    }
-    else
-    {
-        notify_at_evt(AT_EVT_UNKNOWN_DATA, p_param, len);
-    }
-}
-
-static bool rsp_WLCONN(char *p_param)
-{
-    APP_PRINT_INFO1("rsp_WLCONN %s", TRACE_STRING(p_param));
-    if (strstr(p_param, "OK"))
-    {
-        process_ok_event();
-    }
-    else if (strstr(p_param, "ERROR"))
-    {
-        process_error_event();
-    }
-    else if (strstr((char *)p_param, "wifi connected"))
-    {
-        notify_at_evt(AT_EVT_WIFI_CONNECTED, NULL, 0);
-    }
-    else if (strstr(p_param, "wifi got ip"))
-    {
-        process_got_ip_event(p_param);
-    }
-
-    return true;
-}
-
-static bool rsp_WLDISCONN(char *p_param)
-{
-    APP_PRINT_INFO1("rsp_WLDISCONN %s", TRACE_STRING(p_param));
-    if (strstr(p_param, "OK"))
-    {
-        process_ok_event();
-    }
-    else if (strstr(p_param, "ERROR"))
-    {
-        process_error_event();
-    }
-    else if (strstr((char *)p_param, "wifi disconnected"))
-    {
-        notify_at_evt(AT_EVT_WIFI_DISCONNECTED, NULL, 0);
-    }
-    return true;
-}
-
-static bool rsp_RAW(char *p_param)
-{
-    APP_PRINT_INFO1("rsp_RAW %s", TRACE_STRING(p_param));
-    if (strstr(p_param, "OK"))
-    {
-        process_ok_event();
-    }
-    else if (strstr(p_param, "ERROR"))
-    {
-        process_error_event();
-    }
-    else
-    {
-        notify_at_evt(AT_EVT_UNKNOWN_DATA, (uint8_t *)p_param, strlen(p_param));
-    }
-    return true;
-}
-
-/**
- * @brief Send one SPI frame whose payload is exactly `len` raw bytes (no "AT+"
- *        prefix, no CRLF) - the data phase of AT+SKTSENDRAW. Unlike cmd_send()
- *        the length is explicit, so the payload may hold any byte value.
- */
-static bool send_raw_frame(const uint8_t *data, uint16_t len)
-{
-    if (data == NULL || len == 0) { return false; }
-
-    uint16_t packet_len = SPI_FRAME_HDR_LEN + len + SPI_FRAME_CRC_LEN;
-    uint8_t *send_buf = (uint8_t *)malloc(packet_len);
-    if (send_buf == NULL)
-    {
-        APP_PRINT_ERROR0("[wifi] sendraw malloc fail");
-        return false;
-    }
-
-    send_buf[0] = SPI_PROTO_MAGIC_0;
-    send_buf[1] = SPI_PROTO_MAGIC_1;
-    send_buf[2] = len & 0xFF;
-    send_buf[3] = (len >> 8) & 0xFF;
-    memcpy(&send_buf[SPI_FRAME_HDR_LEN], data, len);
-#if SPI_FRAME_CRC_EN
-    uint32_t crc = checksum_32_spi(0, send_buf, SPI_FRAME_HDR_LEN + len);
-    memcpy(&send_buf[packet_len - 4], &crc, 4);
-#endif
-
-    uint8_t ret = app_spi_master_send_raw_data(send_buf, packet_len);
-    os_mem_free(send_buf);
-
-    if (ret != 0)
-    {
-        APP_PRINT_ERROR1("[wifi] sendraw hw send fail: %d", ret);
-        return false;
-    }
-    return true;
-}
-
-/**
- * @brief Response handler for AT+SKTSENDRAW. The ">>>" prompt is consumed in
- *        atcmd_parser_process(); here we only handle the terminal OK/ERROR.
- *
- *        On OK: notifies spi_file_upload so it can send the next chunk.
- *        On ERROR: notifies spi_file_upload which may retry or abort.
- *        In both cases the AT_EVT_CMD_RESPONSE is still broadcast to all
- *        dispatcher listeners (file_trans etc.) via process_ok/error_event().
- */
-static bool rsp_SENDRAW(char *p_param)
-{
-    APP_PRINT_INFO1("rsp_SENDRAW %s", TRACE_STRING(p_param));
-    if (strstr(p_param, "OK"))
-    {
-        s_sendraw_phase = SENDRAW_IDLE;
-#if SPI_TCP_TP_TX_TASK
-        s_sendraw_stream = false;
-#endif
-        /* Notify SPI file upload that the previous SKTSENDRAW completed
-         * so it can advance to the next chunk. */
-        spi_file_upload_on_sendraw_ok();
-        process_ok_event();
-    }
-    else if (strstr(p_param, "ERROR"))
-    {
-        s_sendraw_phase = SENDRAW_IDLE;
-#if SPI_TCP_TP_TX_TASK
-        s_sendraw_stream = false;
-#endif
-        /* Notify SPI file upload of the error; it may retry or abort. */
-        spi_file_upload_on_sendraw_error();
-        process_error_event();
-    }
-    return true;
-}
-
-/**
- * @brief Queue an AT+SKTSENDRAW transparent send. `cmd_line` is the
- *        "AT+SKTSENDRAW=<id>,<size>\r\n" line; `raw`/`raw_len` is the payload
- *        pushed to the slave once it answers ">>>".
- *
- * @note  `raw` must stay valid until the send completes. The AT engine runs one
- *        command at a time, so a single caller-owned buffer is sufficient.
- */
-bool app_spi_atcmd_sendraw(const char *cmd_line, const uint8_t *raw, uint16_t raw_len)
-{
-    if (cmd_line == NULL || raw == NULL || raw_len == 0) { return false; }
-
-    s_sendraw_data = raw;
-    s_sendraw_len  = raw_len;
-    return app_spi_atcmd_queue_fill(ATCMD_SENDRAW, (char *)cmd_line);
-}
-
-#if SPI_TCP_TP_TX_TASK
-/**
- * @brief Build one [AT][len][payload][CRC] frame directly into the SPI master's
- *        SRAM DMA buffer and hand it off (zero-copy prefill path). The payload
- *        source is chosen at runtime: if an SD-card file was opened by the
- *        higher-level test (app_spi_sd_source_is_open()), up to @p payload_len
- *        bytes are read from it; otherwise the payload is a continuous 0..127
- *        ramp (`*p_ramp` carries the running value across frames).
- *
- *        Flow control is the master's single-buffer semaphore: tx_wait_free()
- *        blocks (yielding the CPU) until the previous frame has finished on the
- *        wire, then this fills the buffer in place and send_prefilled() clocks it
- *        out with no PSRAM staging and no ring copy. Every path that has taken
- *        the buffer MUST return it - send_prefilled() returns it on success/len
- *        error, and tx_release() returns it on the EOF / read-error early-outs -
- *        or the next tx_wait_free() would block forever.
- *
- * @param payload_len  requested payload bytes for this frame.
- * @param p_ramp       running ramp value (used only on the ramp path).
- * @return bytes actually pushed (>=0; may be < payload_len, or 0, at SD EOF),
- *         or -1 on a non-recoverable SPI master / SD read error.
- */
-static int tp_tx_blast_frame(uint16_t payload_len, uint32_t *p_ramp)
-{
-    uint16_t i;
-#if SPI_TX_PROFILE
-    uint32_t t_wait0 = k_cycle_get_32();
-#endif
-
-    /* Acquire the single SRAM DMA buffer (blocks until the previous prefilled
-     * frame has finished on the wire), then build straight into it. */
-    app_spi_master_tx_wait_free();
-    uint8_t *frame = app_spi_master_tx_dma_buf();
-#if SPI_TX_PROFILE
-    uint32_t t_fill0 = k_cycle_get_32();
-#endif
-
-    bool rebuild = true;
-
-    if (app_spi_sd_source_is_open())
-    {
-        int rd = app_spi_sd_source_read(&frame[SPI_FRAME_HDR_LEN], payload_len);
-        if (rd < 0)
-        {
-            APP_PRINT_ERROR1("[wifi] blast sdcard read fail: %d", rd);
-            app_spi_master_tx_release();   /* return the buffer token, no send */
-            return -1;
-        }
-        if (rd == 0)
-        {
-            app_spi_master_tx_release();
-            return 0;   /* EOF: no payload for this frame */
-        }
-        payload_len = (uint16_t)rd;   /* honour a short (final) read */
-        s_blast_built_len = 0;        /* SD payload differs every frame - never reuse */
-    }
-    else if (payload_len == s_blast_built_len)
-    {
-        /* Same-size ramp frame already resident in the single DMA buffer from a
-         * previous send (DMA only reads it, nothing overwrites it between blast
-         * frames). Skip the byte-by-byte refill AND the header rewrite - this is
-         * the ~2.6ms "producer gap" that stalled SCK between frames. */
-        rebuild = false;
-    }
-    else
-    {
-        uint32_t ramp = *p_ramp;
-        for (i = 0; i < payload_len; i++)
-        {
-            frame[SPI_FRAME_HDR_LEN + i] = (uint8_t)(ramp & 0x7F);   /* 0..127 cycle */
-            ramp++;
-        }
-        *p_ramp = ramp;
-        s_blast_built_len = payload_len;
-    }
-
-    if (rebuild)
-    {
-        frame[0] = SPI_PROTO_MAGIC_0;
-        frame[1] = SPI_PROTO_MAGIC_1;
-        frame[2] = payload_len & 0xFF;
-        frame[3] = (payload_len >> 8) & 0xFF;
-#if SPI_FRAME_CRC_EN
-        uint32_t crc = checksum_32_spi(0, frame, SPI_FRAME_HDR_LEN + payload_len);
-        memcpy(&frame[SPI_FRAME_HDR_LEN + payload_len], &crc, 4);
-#endif
-    }
-
-    uint16_t frame_len = SPI_FRAME_HDR_LEN + payload_len + SPI_FRAME_CRC_LEN;
-#if SPI_TX_PROFILE
-    uint32_t t_send0 = k_cycle_get_32();
-#endif
-    uint8_t  ret = app_spi_master_send_prefilled(frame_len);
-    if (ret != SPI_SEND_SUC)
-    {
-        /* send_prefilled() already returned the buffer token on the len error. */
-        APP_PRINT_ERROR1("[wifi] blast frame hw send fail: %d", ret);
-        return -1;
-    }
-#if SPI_TX_PROFILE
-    {
-        uint32_t t_end = k_cycle_get_32();
-        s_txp_wait += (t_fill0 - t_wait0);
-        s_txp_fill += (t_send0 - t_fill0);
-        s_txp_send += (t_end   - t_send0);
-        if (++s_txp_n >= SPI_TX_PROFILE_N)
-        {
-            APP_PRINT_INFO3("[tx-prof] avg us/frame: wait=%u fill=%u send=%u",
-                            txp_us(s_txp_wait / s_txp_n),
-                            txp_us(s_txp_fill / s_txp_n),
-                            txp_us(s_txp_send / s_txp_n));
-            s_txp_n = 0; s_txp_wait = 0; s_txp_fill = 0; s_txp_send = 0;
-        }
-    }
-#endif
-    return (int)payload_len;
-}
-
-/**
- * @brief Dedicated SPI TX "blast" task. Idle until the ">>>" prompt handler
- *        posts a T_TP_TX_MSG, then pushes total_bytes to the slave as
- *        back-to-back SPI_XMIT_SIZE frames (payload = continuous 0..127 ramp).
- *        Running on its own (low-priority) task means the long flood never
- *        blocks the APP task, which stays free to drain RX and catch the
- *        slave's terminal "OK" that ends the SKTSENDRAW.
- */
-static void app_spi_tp_tx_task(void *p_param)
-{
-    const uint16_t payload_max = SPI_XMIT_SIZE - SPI_FRAME_HDR_LEN - SPI_FRAME_CRC_LEN;
-    T_TP_TX_MSG    msg;   /* frames are built into the master's SRAM DMA buffer */
-
-    (void)p_param;
-
-    for (;;)
-    {
-        if (os_msg_recv(s_tp_tx_queue, &msg, 0xFFFFFFFF) == false)
-        {
-            continue;
-        }
-
-        /* File-upload bulk push: build+push the AA-framed protocol frames on this
-         * (low-priority) task instead of inline in the ">>>" parser, so the wifi
-         * task stays free to drain RX and cycle the full-duplex ring's RX slots.
-         * spi_file_upload_bulk_push() owns its own framing/staging buffer and
-         * signals completion via its END EVT; total_bytes is only informational. */
-        if (msg.upload_bulk)
-        {
-            APP_PRINT_INFO1("[wifi] tx task: file-upload bulk push (%u bytes)",
-                            msg.total_bytes);
-            spi_file_upload_bulk_push(msg.total_bytes);
-            continue;
-        }
-
-        uint32_t total = msg.total_bytes;
-        uint32_t sent  = 0;
-        uint32_t ramp  = 0;
-        uint32_t total_pkts = (total + payload_max - 1) / payload_max;   /* ceil */
-
-        s_blast_built_len = 0;   /* force a fresh fill for this blast's first frame */
-
-        APP_PRINT_INFO3("[wifi] blast start: total %u bytes, %u packets, %u bytes/packet",
-                        total, total_pkts, (uint32_t)payload_max);
-
-        /* arm the per-trigger "cur/total" progress log in the SPI master */
-        app_spi_master_tx_progress_begin(total_pkts);
-
-        /* Hold DLPS off for the WHOLE blast with a single session lock instead of
-         * letting the master driver enable/disable it per frame. The refcount
-         * (app_spi_common.c) keeps the hardware lock held even across the brief
-         * moments the TX ring drains between frames, so the SPI1 clock is never
-         * reconfigured mid-stream. Released once below when the blast ends; any
-         * still-in-flight frames keep it held via APP_SPI_XFER_BIT until they
-         * complete. */
-        app_spi_disable_dlps(APP_SPI_BLAST_BIT);
-
-        /* Boost the system/AHB clock so the GDMA can keep the 50MHz SPI FIFO
-         * fed (see SPI_BLAST_CPU_MHZ). Floor is held for the whole blast and
-         * cleared once all bytes are pushed. */
-        {
-            uint32_t boost_mhz = 0;
-            pm_cpu_freq_req(&s_blast_cpu_freq_handle, SPI_BLAST_CPU_MHZ, &boost_mhz);
-            APP_PRINT_INFO2("[wifi] blast cpu boost: req %u MHz, actual %u MHz",
-                            (uint32_t)SPI_BLAST_CPU_MHZ, boost_mhz);
-        }
-
-        while (sent < total)
-        {
-            uint32_t remain = total - sent;
-            uint16_t pl = (remain > payload_max) ? payload_max : (uint16_t)remain;
-            int pushed = tp_tx_blast_frame(pl, &ramp);
-            if (pushed < 0)
-            {
-                break;                       /* hw send / SD read error */
-            }
-            sent += (uint32_t)pushed;
-            if ((uint16_t)pushed < pl)
-            {
-                /* SD EOF (0) or short final read: the file is fully sent. total
-                 * was set to the file size, so this coincides with sent==total;
-                 * break defensively in case the file changed under us. */
-                break;
-            }
-        }
-
-        /* release the SD source (no-op if the ramp path was used) */
-        app_spi_sd_source_close();
-
-        app_spi_master_tx_progress_end();
-
-        /* Blast finished (all bytes pushed): release the session DLPS lock. Any
-         * frames still draining from the TX ring keep the hardware lock held via
-         * APP_SPI_XFER_BIT until their completion callback runs, so DLPS is only
-         * truly re-allowed once the very last frame has gone out. */
-        app_spi_enable_dlps(APP_SPI_BLAST_BIT);
-
-        /* Drop the CPU/AHB clock floor back to the app default. */
-        {
-            uint32_t rest_mhz = 0;
-            pm_cpu_freq_clear(&s_blast_cpu_freq_handle, &rest_mhz);
-        }
-
-        APP_PRINT_INFO2("[wifi] blast done: %u/%u bytes pushed", sent, total);
-    }
-}
-
-/**
- * @brief Start a streaming transparent send (the SPI+TCP "blast" test). Issues
- *        one "AT+SKTSENDRAW=<id>,<total>" header; the ">>>" prompt handler then
- *        wakes the dedicated TX task, which generates and pushes <total> bytes.
- */
-bool app_spi_atcmd_sendraw_stream(uint8_t link_id, uint32_t total_bytes)
-{
-    char cmd_line[40];
-
-    if (total_bytes == 0)
-    {
-        return false;
-    }
-    if (s_tp_tx_queue == NULL || s_tp_tx_task == NULL)
-    {
-        APP_PRINT_ERROR0("[wifi] sendraw stream: TX task not started");
-        return false;
-    }
-    if (s_sendraw_phase != SENDRAW_IDLE)
-    {
-        APP_PRINT_ERROR0("[wifi] sendraw stream: a SENDRAW is already pending");
-        return false;
-    }
-
-    s_sendraw_stream = true;
-    s_stream_total   = total_bytes;
-    s_sendraw_data   = NULL;     /* payload is generated by the TX task */
-    s_sendraw_len    = 0;
-
-    snprintf(cmd_line, sizeof(cmd_line), "AT+SKTSENDRAW=%u,%u\r\n",
-             (unsigned)link_id, (unsigned)total_bytes);
-
-    if (app_spi_atcmd_queue_fill(ATCMD_SENDRAW, cmd_line) == false)
-    {
-        s_sendraw_stream = false;
-        return false;
-    }
-    app_spi_atcmd_trigger_send_flow();
-    return true;
-}
-
-void app_spi_atcmd_set_bulk_mode(bool enable, uint32_t total)
-{
-    s_sendraw_bulk_mode = enable;
-    if (enable)
-    {
-        s_stream_total = total;
-    }
-}
-#endif /* SPI_TCP_TP_TX_TASK */
-
-static void spi_atcmd_timeout_cb(uint8_t timer_evt, uint16_t param)
-{
-    APP_PRINT_TRACE2("spi_atcmd_timeout_cb: timer_id %d, param %d", timer_evt, param);
-
-    switch (timer_evt)
-    {
-    case UART_ATCMD_RESEND_TIMER:
-        {
-            app_stop_timer(&timer_handle_atcmd_resend);
-            if (at_cmd_t.resend_cnt >= ATCMD_RESEND_CNT)
-            {
-                /* Notify the file upload module if a SKTSENDRAW timed out,
-                 * so it can retry or abort instead of hanging forever. */
-                if (at_cmd_t.cur_cmd == ATCMD_SENDRAW &&
-                    s_sendraw_phase != SENDRAW_IDLE)
-                {
-                    spi_file_upload_on_sendraw_error();
-                }
-                at_cmd_t.cur_cmd = ATCMD_NUM;
-                at_cmd_t.resend_cnt = 0;
-                at_cmd_t.rx_cnt = 0;
-                s_sendraw_phase = SENDRAW_IDLE;
-#if SPI_TCP_TP_TX_TASK
-                s_sendraw_stream = false;
-#endif
-                spi_atcmd_queue_flush(1);
-            }
-            else
-            {
-                at_cmd_t.resend_cnt++;
-                // TODO: Not implemented
-            }
-
-            app_spi_atcmd_trigger_send_flow();
-        }
-        break;
-    default:
-        break;
-    }
-}
-
-bool app_spi_atcmd_queue_fill(T_ATCMD_TYPE cmd, char *param)
-{
-    APP_PRINT_TRACE1("[wifi] app_spi_atcmd_queue_fill: cmd %d", cmd);
-    T_AT_CMD_QUEUE *cmd_queue_pkt;
-    uint16_t param_len = 1;
-    if (param != NULL)
-    {
-        param_len += strlen(param);
-    }
-
-    cmd_queue_pkt = (T_AT_CMD_QUEUE *)os_mem_alloc(OS_MEM_TYPE_DATA,
-                                                   sizeof(T_AT_CMD_QUEUE) + param_len);
-    if (cmd_queue_pkt == NULL)
-    {
-        APP_PRINT_ERROR0("[wifi] uart atcmd queue fill get buffer error");
-        return false;
-    }
-
-    cmd_queue_pkt->cmd = cmd;
-    memset(cmd_queue_pkt->param, 0, param_len);
-    if (param_len > 1)
-    {
-        memcpy(cmd_queue_pkt->param, param, param_len - 1);
-    }
-    os_queue_in(&at_cmd_queue, cmd_queue_pkt);
-
-    return true;
-}
+/*============================================================================*
+ *                        Event broadcast to listeners
+ *============================================================================*/
 
 static void notify_at_evt(T_AT_EVT_TYPE evt, uint8_t *p_data, uint16_t len)
 {
@@ -1383,50 +154,952 @@ bool app_spi_atcmd_register_callback(app_spi_atcmd_cb_t cb)
     return true;
 }
 
-void app_spi_atcmd_rx_bytes_start(void)
+/*============================================================================*
+ *                      Queue + one-command-in-flight core
+ *============================================================================*/
+
+/** @brief The queued command at @p offset from the head, or NULL. The head is
+ *         the in-flight one: it is dequeued only on completion. */
+static void *spi_atcmd_queue_peek(int offset)
 {
-    s_rx_payload_bytes = 0;
-    s_rx_frame_cnt = 0;
-    s_rx_count_en = true;
+    return os_queue_peek(&at_cmd_queue, offset);
 }
 
-uint32_t app_spi_atcmd_rx_bytes_get(void)
+static void spi_atcmd_queue_flush(uint16_t cnt)
 {
-    return s_rx_payload_bytes;
+    T_AT_CMD_QUEUE *cmd_queue_pkt;
+    APP_PRINT_TRACE1("[wifi] spi atcmd queue flush: %d", cnt);
+    if (cnt > at_cmd_queue.count)
+    {
+        cnt = at_cmd_queue.count;
+    }
+    for (uint16_t i = 0; i < cnt; i++)
+    {
+        cmd_queue_pkt = os_queue_out(&at_cmd_queue);
+        os_mem_free(cmd_queue_pkt);
+    }
 }
 
-void app_spi_atcmd_rx_bytes_stop(void)
+/**
+ * @brief Fire the in-flight command's cb once, drop it, idle the engine and kick
+ *        the next.
+ * @note  Single exit path for terminal line / timeout / send fail, so the
+ *        verdict and the close notification happen exactly once.
+ *
+ * @param p_result  verdict handed to the command's done_cb.
+ */
+static void spi_atcmd_complete_current(const T_AT_CMD_RESULT *p_result)
 {
-    s_rx_count_en = false;
+    T_AT_CMD_QUEUE *pkt = (T_AT_CMD_QUEUE *)os_queue_out(&at_cmd_queue);
+    T_SPI_ATCMD_TYPE closed_cmd = s_cur_cmd;
+    T_AT_CMD_RESULT result = *p_result;
+
+    app_stop_timer(&timer_handle_atcmd_resend);
+
+    s_cur_cmd     = ATCMD_NUM;
+    s_resend_cnt  = 0;
+    s_dataph_data = NULL;
+    s_dataph_len  = 0;
+    s_result_cmd  = ATCMD_NUM;
+
+    /* Tell the data path the loop is closed BEFORE any cb runs: a tt data phase
+     * must be disarmed before the next command can go out, whichever way this
+     * command ended. */
+    if (s_cmd_close_cb != NULL)
+    {
+        s_cmd_close_cb(closed_cmd, false);
+    }
+
+    if (pkt != NULL)
+    {
+        app_spi_atcmd_done_cb_t cb  = pkt->done_cb;
+        void                   *ctx = pkt->p_ctx;
+        T_SPI_ATCMD_TYPE        cmd = pkt->cmd;
+
+        /* Free before invoking: the cb may queue another command (or reset the
+         * engine), and must never be able to reach this node again. */
+        os_mem_free(pkt);
+
+        /* Named here rather than in each caller's cb: only the engine knows both
+         * which AT command was in flight and how it ended. */
+        if (result.state != AT_CMD_RSP_STATE_OK)
+        {
+            APP_PRINT_ERROR3("[wifi] %s failed: %s, rsp %s",
+                             TRACE_STRING(at_cmd_table[cmd].p_cmd),
+                             TRACE_STRING(result.state == AT_CMD_RSP_STATE_TIMEOUT ?
+                                          "timeout" : "ERROR"),
+                             TRACE_STRING(result.p_rsp ? result.p_rsp : "(no response)"));
+        }
+
+        /* Sole completion path: every command carries its own cb. TIMEOUT
+         * arrives here too. */
+        if (cb != NULL)
+        {
+            cb(&result, ctx);
+        }
+    }
+
+    app_spi_atcmd_trigger_send_flow();
+}
+
+T_SPI_ATCMD_TYPE app_spi_atcmd_cur_cmd(void)
+{
+    return s_cur_cmd;
+}
+
+const uint8_t *app_spi_atcmd_dataph_payload(uint16_t *p_len)
+{
+    if (p_len != NULL)
+    {
+        *p_len = s_dataph_len;
+    }
+    return s_dataph_data;
+}
+
+void app_spi_atcmd_rearm_timeout(uint32_t timeout_ms)
+{
+    if (s_cur_cmd >= ATCMD_NUM)
+    {
+        return;
+    }
+    app_start_timer(&timer_handle_atcmd_resend, "atcmd timer",
+                    atcmd_timer_id, UART_ATCMD_RESEND_TIMER, 0, false, timeout_ms);
+}
+
+void app_spi_atcmd_set_data_hooks(app_spi_atcmd_raw_rx_cb_t raw_cb,
+                                  app_spi_atcmd_cmd_close_cb_t close_cb)
+{
+    s_raw_rx_hook  = raw_cb;
+    s_cmd_close_cb = close_cb;
+}
+
+void app_spi_atcmd_trigger_send_flow(void)
+{
+    /* Defer onto the dedicated wifi_8711 task; the handler must not run in the
+     * SPI RX parse / app-timer callback context. */
+    T_WIFI_8711_MSG msg = {.event = WIFI_8711_EVENT_ATCMD_FLOW_CTRL, .buf = NULL};
+    if (!app_send_msg_to_wifi_8711_task(&msg))
+    {
+        APP_PRINT_ERROR0("[wifi] atcmd flow msg send fail !");
+    }
+}
+
+/** @brief Send the next queued command if the engine is idle, so at most one is
+ *         in flight. A no-op while busy: safe to call after every queue_fill. */
+void spi_atcmd_flow_ctrl_handler(void)
+{
+    if (s_cur_cmd != ATCMD_NUM)
+    {
+        APP_PRINT_INFO1("[wifi] busy, cur cmd=0x%x", s_cur_cmd);
+        return;
+    }
+
+    T_AT_CMD_QUEUE *cmd_queue_pkt = (T_AT_CMD_QUEUE *)spi_atcmd_queue_peek(0);
+    if (cmd_queue_pkt == NULL)
+    {
+        return;
+    }
+
+    T_SPI_ATCMD_TYPE cmd = cmd_queue_pkt->cmd;
+
+    if (cmd >= ATCMD_NUM)
+    {
+        spi_atcmd_queue_flush(1);
+        return;
+    }
+
+    APP_PRINT_INFO1("[wifi] sending cmd type: %d", cmd);
+
+    /* Publish the data-phase payload before the command line goes out, so the
+     * data path can push it the moment the module's prompt arrives. */
+    if (at_cmd_table[cmd].has_data_phase)
+    {
+        s_dataph_data = cmd_queue_pkt->raw;
+        s_dataph_len  = cmd_queue_pkt->raw_len;
+    }
+    else
+    {
+        s_dataph_data = NULL;
+        s_dataph_len  = 0;
+    }
+
+    /* Claim the slot BEFORE the command goes out: the reply is parsed on this
+     * same wifi_8711 task, but cur_cmd is what attributes it to this command,
+     * and spi_atcmd_complete_current() below relies on it being set. */
+    s_cur_cmd    = cmd;
+    s_resend_cnt = 0;
+
+    /* Fresh accumulator for this command's pre-OK reports. */
+    memset(&s_cmd_result, 0, sizeof(s_cmd_result));
+    s_result_cmd = cmd;
+
+    if (!cmd_send(cmd, cmd_queue_pkt->param))
+    {
+        /* Could not even reach the wire (malloc / SPI error): fail the command
+         * now rather than waiting out its full timeout. */
+        APP_PRINT_ERROR1("[wifi] cmd type %d send fail", cmd);
+        T_AT_CMD_RESULT result = {.state = AT_CMD_RSP_STATE_ERROR};
+        spi_atcmd_complete_current(&result);
+        return;
+    }
+
+    if (!at_cmd_table[cmd].wait_rsp)
+    {
+        /* Fire-and-forget: no response is expected, so complete right away and
+         * let the next queued command go out. */
+        T_AT_CMD_RESULT result = {.state = AT_CMD_RSP_STATE_OK};
+        spi_atcmd_complete_current(&result);
+        return;
+    }
+
+    app_start_timer(&timer_handle_atcmd_resend, "atcmd timer",
+                    atcmd_timer_id, UART_ATCMD_RESEND_TIMER, 0, false,
+                    at_cmd_table[cmd].timeout_ms);
+}
+
+/**
+ * @brief Send one AT command as a SPI frame: [AT][len][prefix+param+CRLF][Cksum].
+ *        The prefix comes from at_cmd_table.
+ *
+ * @param cmd      which command to send; supplies the prefix.
+ * @param cmd_str  parameter tail; NULL means none (e.g. AT+WLDISCONN).
+ * @return true if the frame was handed to the SPI layer.
+ */
+static bool cmd_send(T_SPI_ATCMD_TYPE cmd, const char *cmd_str)
+{
+    const char *prefix     = at_cmd_table[cmd].p_cmd;
+    uint16_t    prefix_len = (uint16_t)strlen(prefix);
+    uint16_t    param_len;
+
+    if (cmd_str == NULL) { cmd_str = ""; }
+    param_len = (uint16_t)strlen(cmd_str);
+
+    /* Append CRLF only when the caller did not already supply it. */
+    bool need_crlf = !(param_len >= 2 &&
+                       cmd_str[param_len - 2] == '\r' && cmd_str[param_len - 1] == '\n');
+
+    uint16_t raw_data_len = prefix_len + param_len + (need_crlf ? 2 : 0);
+    uint16_t packet_len = SPI_FRAME_HDR_LEN + raw_data_len + SPI_FRAME_CKSUM_LEN;
+
+    uint8_t *send_buf = (uint8_t *)os_mem_alloc(OS_MEM_TYPE_DATA, packet_len);
+    if (send_buf == NULL)
+    {
+        APP_PRINT_ERROR0("Send Malloc Fail");
+        return false;
+    }
+
+    send_buf[0] = SPI_PROTO_MAGIC_0;
+    send_buf[1] = SPI_PROTO_MAGIC_1;
+    send_buf[2] = raw_data_len & 0xFF;        // Len Low
+    send_buf[3] = (raw_data_len >> 8) & 0xFF; // Len High
+
+    uint16_t ofs = SPI_FRAME_HDR_LEN;
+    memcpy(&send_buf[ofs], prefix, prefix_len);
+    ofs += prefix_len;
+    memcpy(&send_buf[ofs], cmd_str, param_len);
+    ofs += param_len;
+    if (need_crlf)
+    {
+        send_buf[ofs++] = '\r';
+        send_buf[ofs++] = '\n';
+    }
+
+    uint8_t ret = app_spi_master_send_raw_data(send_buf, packet_len);
+
+    os_mem_free(send_buf);
+
+    if (ret != 0)
+    {
+        APP_PRINT_ERROR1("SPI Hardware Send Fail: %d", ret);
+        return false;
+    }
+
+    return true;
+}
+
+bool app_spi_atcmd_send_raw_frame(const uint8_t *data, uint16_t len)
+{
+    if (data == NULL || len == 0) { return false; }
+
+    /* Over the cap the slave drops the whole frame ("recv_len error"), losing
+     * bytes the SENDRAW count still expects - so refuse instead. */
+    if (len > SPI_FRAME_PAYLOAD_MAX)
+    {
+        APP_PRINT_ERROR2("[wifi] sendraw len %u over cap %u", len,
+                         (uint32_t)SPI_FRAME_PAYLOAD_MAX);
+        return false;
+    }
+
+    uint16_t packet_len = SPI_FRAME_HDR_LEN + len + SPI_FRAME_CKSUM_LEN;
+    uint8_t *send_buf = (uint8_t *)os_mem_alloc(OS_MEM_TYPE_DATA, packet_len);
+    if (send_buf == NULL)
+    {
+        APP_PRINT_ERROR0("[wifi] sendraw malloc fail");
+        return false;
+    }
+
+    send_buf[0] = SPI_PROTO_MAGIC_0;
+    send_buf[1] = SPI_PROTO_MAGIC_1;
+    send_buf[2] = len & 0xFF;
+    send_buf[3] = (len >> 8) & 0xFF;
+    memcpy(&send_buf[SPI_FRAME_HDR_LEN], data, len);
+
+    uint8_t ret = app_spi_master_send_raw_data(send_buf, packet_len);
+    os_mem_free(send_buf);
+
+    if (ret != 0)
+    {
+        APP_PRINT_ERROR1("[wifi] sendraw hw send fail: %d", ret);
+        return false;
+    }
+    return true;
+}
+
+static void spi_atcmd_timeout_cb(uint8_t timer_evt, uint16_t param)
+{
+    APP_PRINT_TRACE2("spi_atcmd_timeout_cb: timer_id %d, param %d", timer_evt, param);
+
+    switch (timer_evt)
+    {
+    case UART_ATCMD_RESEND_TIMER:
+        {
+            app_stop_timer(&timer_handle_atcmd_resend);
+            if (s_resend_cnt >= ATCMD_RESEND_CNT)
+            {
+                /* Resend budget spent: report TIMEOUT to the bound callback (and
+                 * close the data phase on the way out), then start the next. */
+                s_rx_cnt = 0;   /* a half-received line must not prefix the next */
+                T_AT_CMD_RESULT result = {.state = AT_CMD_RSP_STATE_TIMEOUT};
+                spi_atcmd_complete_current(&result);
+            }
+            else
+            {
+                s_resend_cnt++;
+                // TODO: Not implemented
+                app_spi_atcmd_trigger_send_flow();
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/*============================================================================*
+ *                 Per-line handling: attribute, read, complete
+ *============================================================================*/
+
+/** @brief How a received line relates to the in-flight command. */
+typedef enum
+{
+    LINE_DATA,          /* a data/report row, the command is still running */
+    LINE_OK,            /* "OK": the command succeeded                     */
+    LINE_ERROR,         /* "ERROR" / "ERROR:<n>": the command failed       */
+} at_line_kind_t;
+
+/**
+ * @brief Classify one line and, for "ERROR:<n>", read out <n>.
+ * @note  Matched from the START, not strstr: an SSID may contain "OK".
+ *
+ * @param p_param   the received line, NUL-terminated.
+ * @param p_err     receives the code (0 for a bare "ERROR"); may be NULL.
+ * @return which of the three kinds of line this is.
+ */
+static at_line_kind_t rsp_classify_line(const char *p_param, uint8_t *p_err)
+{
+    if (p_err != NULL) { *p_err = 0; }
+
+    /* A batched frame can leave a blank that would hide the "OK". */
+    while (*p_param == ' ' || *p_param == '\t') { p_param++; }
+
+    if (strncmp(p_param, ATCMD_RSP_OK, strlen(ATCMD_RSP_OK)) == 0)
+    {
+        return LINE_OK;
+    }
+
+    if (strncmp(p_param, ATCMD_RSP_ERR, strlen(ATCMD_RSP_ERR)) != 0)
+    {
+        return LINE_DATA;
+    }
+
+    /* atoi() on a missing tail yields 0 = "no code reported". */
+    const char *p_colon = strchr(p_param, ':');
+    if (p_err != NULL && p_colon != NULL)
+    {
+        *p_err = (uint8_t)atoi(p_colon + 1);
+    }
+    return LINE_ERROR;
+}
+
+/**
+ * @brief What an "ERROR:<n>" means for the command that got it: the same <n> is
+ *        a different failure per command.
+ * @note  Logging only - code that must ACT reads result->err_code.
+ *
+ * @param cmd  the command that failed.
+ * @param err  its reported code; 0 when the module sent a bare "ERROR".
+ * @return a short human-readable reason, never NULL.
+ */
+static const char *rsp_err_reason(T_SPI_ATCMD_TYPE cmd, uint8_t err)
+{
+    if (err == 0)                { return "no code reported"; }
+    if (err == AT_ERR_PARAM)     { return "bad or missing parameter"; }
+
+    switch (cmd)
+    {
+    case ATCMD_WLCONN:
+        if (err == AT_ERR_WLCONN_AUTH)     { return "auth failed (wrong password)"; }
+        if (err == AT_ERR_WLCONN_NO_AP)    { return "SSID not found"; }
+        break;
+    case ATCMD_SKTSERVER:
+        if (err == AT_ERR_SKTSERVER_BIND)  { return "port busy or listen failed"; }
+        break;
+    case ATCMD_SKTCLIENT:
+        if (err == AT_ERR_SKTCLIENT_CONNECT) { return "connect to server failed"; }
+        break;
+    case ATCMD_SENDRAW:
+        if (err == AT_ERR_SENDRAW_SHORT)   { return "fewer bytes sent than declared"; }
+        break;
+    default:
+        break;
+    }
+    return "unknown code";
+}
+
+/**
+ * @brief Read the IP out of a "wifi got ip" report and publish it.
+ *        Format: [$]wifi got ip: "172.20.10.4"
+ */
+static void process_got_ip_event(char *p_str)
+{
+    T_AT_IP_ADDR ip_data = {0};
+    int ip[4] = {0};
+
+    char *p_start = strchr(p_str, '"');
+
+    if (p_start != NULL)
+    {
+        p_start++;
+
+        if (sscanf(p_start, "%d.%d.%d.%d", &ip[0], &ip[1], &ip[2], &ip[3]) == 4)
+        {
+            ip_data.octets[0] = (uint8_t)ip[0];
+            ip_data.octets[1] = (uint8_t)ip[1];
+            ip_data.octets[2] = (uint8_t)ip[2];
+            ip_data.octets[3] = (uint8_t)ip[3];
+
+            APP_PRINT_INFO4("[wifi] process_got_ip_event: IP %d.%d.%d.%d",
+                            ip_data.octets[0], ip_data.octets[1],
+                            ip_data.octets[2], ip_data.octets[3]);
+
+            /* Precedes the WLCONN OK, so its cb reports IP with verdict. */
+            s_cmd_result.ip     = ip_data;
+            s_cmd_result.has_ip = true;
+
+            notify_at_evt(AT_EVT_WIFI_GOT_IP, (uint8_t *)&ip_data, sizeof(T_AT_IP_ADDR));
+            return;
+        }
+    }
+
+    APP_PRINT_WARN1("[wifi] process_got_ip_event: Parse IP Failed: %s", TRACE_STRING(p_str));
+}
+
+/** @brief "wifi connected": association up, DHCP pending.
+ *  @note  A mid-flight detail, so recorded for the cb, not broadcast. */
+static void process_wifi_connected_event(void)
+{
+    APP_PRINT_INFO0("[wifi] wifi connected: link up, waiting for DHCP");
+}
+
+static void process_unsolicited_msg(char *p_param, uint16_t len)
+{
+    if (strstr(p_param, "ATCMD READY"))
+    {
+        /* Boot banner as its own event, so the connect fires exactly on ready:
+         * the old blind ~2s wait raced the ~7s cold boot. */
+        APP_PRINT_INFO0("[wifi] module boot banner: ATCMD READY");
+        notify_at_evt(AT_EVT_MODULE_READY, NULL, 0);
+    }
+    else if (strstr(p_param, "wifi got ip"))
+    {
+        process_got_ip_event(p_param);
+    }
+    else if (strstr(p_param, "wifi connected"))
+    {
+        process_wifi_connected_event();
+    }
+    else if (strstr(p_param, "wifi disconnected"))
+    {
+        notify_at_evt(AT_EVT_WIFI_DISCONNECTED, NULL, 0);
+    }
+    else
+    {
+        notify_at_evt(AT_EVT_UNKNOWN_DATA, (uint8_t *)p_param, len);
+    }
+}
+
+/**
+ * @brief The generic verdict every handler falls back to: classify the line and,
+ *        if it is terminal, record the code and end the command.
+ * @note  err_code / p_rsp land in s_cmd_result, which
+ *        spi_atcmd_complete_current() hands to the command's done_cb.
+ *
+ * @param p_param  the received line.
+ * @return DONE_OK / DONE_ERROR for a terminal line, else NOT_HANDLED.
+ */
+static T_AT_CMD_RSP_RESULT rsp_notify_status(char *p_param)
+{
+    uint8_t        err_code = 0;
+    at_line_kind_t kind     = rsp_classify_line(p_param, &err_code);
+
+    if (kind == LINE_DATA)
+    {
+        return AT_CMD_RSP_NOT_HANDLED;
+    }
+
+    s_cmd_result.err_code = err_code;
+    return (kind == LINE_OK) ? AT_CMD_RSP_DONE_OK : AT_CMD_RSP_DONE_ERROR;
+}
+
+/**
+ * @brief Default generic OK/ERROR handler.
+ * @note  SKTCFG/SKTDEL ERROR:1 = bad param or already gone; SKTCLIENT ERROR:3 =
+ *        refused or timed out. SENDRAW's ">>>" belongs to the data path.
+ */
+static T_AT_CMD_RSP_RESULT rsp_status(char *p_param)
+{
+    return rsp_notify_status(p_param);
+}
+
+/**
+ * @brief AT+WLCONN: its progress reports precede the terminal line.
+ * @note  Normally prefixed "[$]" and already handled; these branches are the
+ *        fallback for firmware that omits the prefix.
+ */
+static T_AT_CMD_RSP_RESULT rsp_WLCONN(char *p_param)
+{
+    T_AT_CMD_RSP_RESULT result = rsp_notify_status(p_param);
+    if (result != AT_CMD_RSP_NOT_HANDLED)
+    {
+        return result;
+    }
+
+    if (strstr(p_param, "wifi connected"))
+    {
+        process_wifi_connected_event();
+        return AT_CMD_RSP_IN_PROGRESS;
+    }
+
+    if (strstr(p_param, "wifi got ip"))
+    {
+        process_got_ip_event(p_param);
+        return AT_CMD_RSP_IN_PROGRESS;
+    }
+
+    return AT_CMD_RSP_NOT_HANDLED;
+}
+
+/**
+ * @brief AT+WLDISCONN: "wifi disconnected" then the terminal line.
+ * @note  ERROR:1 = already down or teardown failed; benign either way.
+ */
+static T_AT_CMD_RSP_RESULT rsp_WLDISCONN(char *p_param)
+{
+    T_AT_CMD_RSP_RESULT result = rsp_notify_status(p_param);
+    if (result != AT_CMD_RSP_NOT_HANDLED)
+    {
+        return result;
+    }
+
+    if (strstr(p_param, "wifi disconnected"))
+    {
+        notify_at_evt(AT_EVT_WIFI_DISCONNECTED, NULL, 0);
+        return AT_CMD_RSP_IN_PROGRESS;
+    }
+
+    return AT_CMD_RSP_NOT_HANDLED;
+}
+
+/**
+ * @brief AT+SKTSTATE: the ONE command with real data rows, one per live socket.
+ * @note  Each row is forwarded so a listener can enumerate the links.
+ */
+static T_AT_CMD_RSP_RESULT rsp_SKTSTATE(char *p_param)
+{
+    T_AT_CMD_RSP_RESULT result = rsp_notify_status(p_param);
+    if (result != AT_CMD_RSP_NOT_HANDLED)
+    {
+        return result;
+    }
+
+    APP_PRINT_INFO1("[wifi] SKTSTATE link: %s", TRACE_STRING(p_param));
+    notify_at_evt(AT_EVT_UNKNOWN_DATA, (uint8_t *)p_param, strlen(p_param));
+    return AT_CMD_RSP_IN_PROGRESS;
+}
+
+/** @brief Did the handler end the command? Only these two advance the queue. */
+static bool spi_atcmd_result_is_done(T_AT_CMD_RSP_RESULT result)
+{
+    return result == AT_CMD_RSP_DONE_OK || result == AT_CMD_RSP_DONE_ERROR;
+}
+
+/**
+ * @brief Dispatch one received line to the in-flight command's handler.
+ * @note  No prefix scan over the whole table (the UART engine's p_rsp loop): the
+ *        8711 answers a bare "OK", so a line can only be the in-flight command's.
+ *
+ * @param p_line    the received line, NUL-terminated.
+ * @param line_len  its length, for the unsolicited-report listeners.
+ * @return that command's verdict, or NOT_HANDLED if the line was not terminal.
+ */
+static T_AT_CMD_RSP_RESULT process_response_line(char *p_line, uint16_t line_len)
+{
+    T_SPI_ATCMD_TYPE cur = app_spi_atcmd_cur_cmd();
+
+    /* Synced before ANY read of the line: WLCONN's "[$]" reports write into the
+     * accumulator before its OK, and a later reset would wipe them. */
+    if (cur != s_result_cmd)
+    {
+        memset(&s_cmd_result, 0, sizeof(s_cmd_result));
+        s_result_cmd = cur;
+    }
+
+    /* Checked first: a "[$]" report can contain "OK" and would complete early. */
+    if (strstr(p_line, ATCMD_UNSOLICITED_PREFIX) != NULL || cur >= ATCMD_NUM)
+    {
+        process_unsolicited_msg(p_line, line_len);
+        return AT_CMD_RSP_NOT_HANDLED;
+    }
+
+    T_AT_CMD_RSP rsp_func = at_cmd_table[cur].rsp_func;
+    T_AT_CMD_RSP_RESULT result = AT_CMD_RSP_NOT_HANDLED;
+
+    if (rsp_func != NULL)
+    {
+        result = rsp_func(p_line);
+    }
+
+    /* NOT_HANDLED = the command disowned the line, so report it rather than drop
+     * it: firmware may omit the "[$]" prefix on a spontaneous report. */
+    if (result == AT_CMD_RSP_NOT_HANDLED)
+    {
+        process_unsolicited_msg(p_line, line_len);
+    }
+
+    return result;
+}
+
+/**
+ * @brief Handle one assembled line: dispatch it, then complete the command if
+ *        that line was its verdict.
+ */
+static void at_rsp_on_line(uint8_t *p_data, uint16_t len)
+{
+    /* Log what the module reports. Suppressed during the downlink TP test,
+     * where every line would be raw flood data. */
+    if (!spi_atcmd_bulk_rx_quiet())
+    {
+        APP_PRINT_INFO1("[wifi] << %s", TRACE_STRING(p_data));
+    }
+
+    T_SPI_ATCMD_TYPE    cur    = app_spi_atcmd_cur_cmd();
+    T_AT_CMD_RSP_RESULT result = process_response_line((char *)p_data, len);
+
+    if (!spi_atcmd_result_is_done(result))
+    {
+        return;
+    }
+
+    if (result == AT_CMD_RSP_DONE_ERROR)
+    {
+        APP_PRINT_ERROR3("[wifi] CMD %d failed: ERROR:%d (%s)", cur,
+                         s_cmd_result.err_code,
+                         TRACE_STRING(rsp_err_reason(cur, s_cmd_result.err_code)));
+    }
+    else
+    {
+        APP_PRINT_INFO1("[wifi] CMD %d OK, trigger next", cur);
+    }
+
+    /* The handler already recorded p_rsp / err_code; add the verdict, fire the
+     * bound done_cb and start the next command. */
+    T_AT_CMD_RESULT cmd_result = s_cmd_result;
+    cmd_result.state = (result == AT_CMD_RSP_DONE_OK) ? AT_CMD_RSP_STATE_OK
+                       : AT_CMD_RSP_STATE_ERROR;
+    cmd_result.p_rsp = (const char *)p_data;
+    spi_atcmd_complete_current(&cmd_result);
+}
+
+/**
+ * @brief Copy one line out of the assembly buffer, NUL-terminate it and hand it
+ *        to at_rsp_on_line().
+ * @note  Copied out rather than terminated in place: a handler may queue the
+ *        next command, whose reply would land in s_rx_buf mid-dispatch.
+ *
+ * @param start_idx  where the line starts in s_rx_buf.
+ * @param line_len   its length, newline already stripped; 0 is ignored.
+ */
+static void atcmd_emit_line(uint16_t start_idx, uint16_t line_len)
+{
+    if (line_len == 0)
+    {
+        return;
+    }
+
+    uint8_t *p_line = os_mem_alloc(OS_MEM_TYPE_DATA, line_len + 1);  /* +1: NUL */
+    if (p_line == NULL)
+    {
+        return;
+    }
+
+    memcpy(p_line, &s_rx_buf[start_idx], line_len);
+    p_line[line_len] = '\0';
+
+    at_rsp_on_line(p_line, line_len);
+
+    os_mem_free(p_line);
+}
+
+/**
+ * @brief Split the buffered bytes into CRLF-terminated lines, each handed to
+ *        at_rsp_on_line(). Single O(n) pass, as in the UART engine.
+ * @note  Whatever follows the last newline stays buffered for the next frame,
+ *        unless it already carries a terminal OK / ERROR (see step 5).
+ */
+static void atcmd_parser_process(void)
+{
+    if (s_rx_cnt == 0) { return; }
+
+    /* The data path gets the un-split bytes first: the tt marker ">>>" carries no
+     * CRLF and would never become a line. Parsing continues either way - the
+     * terminal OK can follow in the same frame. */
+    if (s_raw_rx_hook != NULL)
+    {
+        s_raw_rx_hook(s_rx_buf, &s_rx_cnt);
+        if (s_rx_cnt == 0) { return; }
+    }
+
+    uint16_t processed_len = 0;
+    uint16_t start_idx = 0;
+    uint16_t i;
+
+    for (i = 0; i < s_rx_cnt; i++)
+    {
+        /* 1. Skip the newlines a previous line left behind: the module pads with
+         *    bare CRs and blank lines, which would emit empty lines. */
+        while (start_idx < s_rx_cnt &&
+               (s_rx_buf[start_idx] == '\r' || s_rx_buf[start_idx] == '\n'))
+        {
+            start_idx++;
+            i = start_idx;
+        }
+
+        if (start_idx >= s_rx_cnt)
+        {
+            processed_len = s_rx_cnt;    /* padding only: consume the lot */
+            break;
+        }
+
+        /* 2. Cut at the newline, dropping the CR of a CRLF. */
+        if (s_rx_buf[i] == '\n')
+        {
+            uint16_t end_idx = i;
+            if (end_idx > 0 && s_rx_buf[end_idx - 1] == '\r')
+            {
+                end_idx--;
+            }
+
+            /* 3. Hand out the line, then step past the newline. */
+            atcmd_emit_line(start_idx, end_idx - start_idx);
+
+            processed_len = i + 1;
+            start_idx = processed_len;
+        }
+    }
+
+    /* A handler may reset the engine (see spi_atcmd_complete_current), which
+     * empties the buffer under us: the offsets below are then stale, and the
+     * subtraction would wrap into a buffer-sized memmove. */
+    if (s_rx_cnt < processed_len)
+    {
+        s_rx_cnt = 0;
+        return;
+    }
+
+    /* 4. Compact: the half line after the last newline waits for the next frame. */
+    if (processed_len > 0)
+    {
+        uint16_t remain_len = s_rx_cnt - processed_len;
+        if (remain_len > 0)
+        {
+            memmove(s_rx_buf, &s_rx_buf[processed_len], remain_len);
+        }
+        s_rx_cnt = remain_len;
+        /* The leftover now starts at index 0, so the no-newline branch below must
+         * scan from there: start_idx still holds the stale pre-memmove offset. */
+        start_idx = 0;
+    }
+
+    /* 5. Terminal line with no newline of its own ("...socket:0\r\nOK"): waiting
+     *    for one would stall the command until its timeout. */
+    if (s_rx_cnt > 0 && start_idx < s_rx_cnt)
+    {
+        s_rx_buf[s_rx_cnt] = '\0';      /* fits: the fill stops at FILL_MAX */
+
+        if (strstr((char *)&s_rx_buf[start_idx], ATCMD_RSP_OK) != NULL ||
+            strstr((char *)&s_rx_buf[start_idx], ATCMD_RSP_ERR) != NULL)
+        {
+            atcmd_emit_line(start_idx, s_rx_cnt - start_idx);
+            s_rx_cnt = 0;
+        }
+    }
+
+    /* 6. A line longer than the buffer is not an AT response: drop it, rather
+     *    than wedge the parser on bytes that can never produce a newline. */
+    if (s_rx_cnt >= AT_RX_FILL_MAX)
+    {
+        APP_PRINT_WARN0("[wifi] RX Buf Full without newline, clear!");
+        s_rx_cnt = 0;
+    }
+}
+
+/**
+ * @brief The AT-text share of the RX stream: buffer it and split it into lines.
+ * @note  Frame unpacking, the inbound-data split and the bulk tap happen one
+ *        layer down, in app_spi_common.c's single receive callback.
+ */
+static void spi_atcmd_rcv_cb(const uint8_t *payload, uint16_t payload_len)
+{
+    if (payload == NULL || payload_len == 0)
+    {
+        return;
+    }
+
+    if (s_rx_cnt + payload_len > AT_RX_FILL_MAX)
+    {
+        APP_PRINT_ERROR2("[wifi] at rx buf full! cur:%d, add:%d", s_rx_cnt, payload_len);
+        s_rx_cnt = 0;
+    }
+
+    /* Clamp to the space left: a frame that big is filtered by the dispatcher's
+     * tap, but never let a stale s_rx_cnt turn a long line into an overflow. */
+    uint16_t copy_len = payload_len;
+    if (copy_len > AT_RX_FILL_MAX - s_rx_cnt)
+    {
+        copy_len = AT_RX_FILL_MAX - s_rx_cnt;
+    }
+
+    memcpy(s_rx_buf + s_rx_cnt, payload, copy_len);
+    s_rx_cnt += copy_len;
+
+    atcmd_parser_process();
+}
+
+/*============================================================================*
+ *                         Queueing and lifecycle
+ *============================================================================*/
+
+bool app_spi_atcmd_queue_fill(T_SPI_ATCMD_TYPE cmd, const char *param,
+                              const uint8_t *raw, uint16_t raw_len,
+                              app_spi_atcmd_done_cb_t done_cb, void *p_ctx)
+{
+    APP_PRINT_TRACE2("[wifi] app_spi_atcmd_queue_fill: cmd %d, cb %d", cmd, (done_cb != NULL));
+    T_AT_CMD_QUEUE *cmd_queue_pkt;
+    uint16_t param_len = 1;
+
+    if (cmd >= ATCMD_NUM)
+    {
+        APP_PRINT_ERROR1("[wifi] atcmd queue fill: bad cmd %d", cmd);
+        return false;
+    }
+    if (raw == NULL) { raw_len = 0; }
+    if (param != NULL)
+    {
+        param_len += strlen(param);
+    }
+
+    /* The payload is COPIED onto the node, not referenced: it is only read much
+     * later, at the ">>>" prompt. Callers build successive frames in one static
+     * scratch buffer (spi_file_upload's s_tx_buf), and the upload path can queue
+     * two frames back to back, so keeping a pointer made the first command send
+     * the second one's bytes. Bulk/blast SENDRAW passes raw == NULL and so is
+     * unaffected - those payloads are still generated straight into the DMA buf. */
+    cmd_queue_pkt = (T_AT_CMD_QUEUE *)os_mem_alloc(OS_MEM_TYPE_DATA,
+                                                   sizeof(T_AT_CMD_QUEUE) + param_len + raw_len);
+    if (cmd_queue_pkt == NULL)
+    {
+        APP_PRINT_ERROR0("[wifi] uart atcmd queue fill get buffer error");
+        return false;
+    }
+
+    cmd_queue_pkt->cmd = cmd;
+    /* The cb travels with the queue node, so two modules can queue the same
+     * command with different completion handlers. */
+    cmd_queue_pkt->done_cb = done_cb;
+    cmd_queue_pkt->p_ctx   = p_ctx;
+    cmd_queue_pkt->raw_len = raw_len;
+    memset(cmd_queue_pkt->param, 0, param_len);
+    if (param_len > 1)
+    {
+        memcpy(cmd_queue_pkt->param, param, param_len - 1);
+    }
+    /* Payload sits right after the NUL-terminated param tail on the same node. */
+    if (raw_len > 0)
+    {
+        uint8_t *p_raw = (uint8_t *)cmd_queue_pkt->param + param_len;
+        memcpy(p_raw, raw, raw_len);
+        cmd_queue_pkt->raw = p_raw;
+    }
+    else
+    {
+        cmd_queue_pkt->raw = NULL;
+    }
+    os_queue_in(&at_cmd_queue, cmd_queue_pkt);
+
+    return true;
 }
 
 void app_spi_atcmd_reset(void)
 {
-    /* Return the AT engine to a clean idle state so a rebooted 8711's first
-     * output (the "ATCMD READY" boot banner) is parsed as an unsolicited line
-     * and NOT misrouted by state left over from a previous power-on session:
-     * an in-flight command (cur_cmd), a half-done AT+SKTSENDRAW (sendraw phase),
-     * bulk/stream/throughput mode still enabled, a partially buffered RX line, or
-     * queued-but-unsent AT commands. The task, queue handle and registered
-     * callbacks are left intact; only the transient state machine is cleared.
-     * Call this on WiFi power-off / before power-on. */
+    /* Clear the transient state (in-flight cmd, queue, half-received line) so a
+     * rebooted 8711's banner is not misrouted. Listeners stay registered. */
     app_stop_timer(&timer_handle_atcmd_resend);
-    spi_atcmd_queue_flush(at_cmd_queue.count);   /* drop any pending AT commands */
 
-    at_cmd_t.cur_cmd    = ATCMD_NUM;
-    at_cmd_t.resend_cnt = 0;
-    at_cmd_t.rx_cnt     = 0;
+    T_SPI_ATCMD_TYPE closed_cmd = s_cur_cmd;
 
-    s_sendraw_phase     = SENDRAW_IDLE;
-    s_sendraw_bulk_mode = false;
-    s_sendraw_stream    = false;
-    s_sendraw_data      = NULL;
-    s_sendraw_len       = 0;
-    s_stream_total      = 0;
+    s_cur_cmd     = ATCMD_NUM;
+    s_resend_cnt  = 0;
+    s_dataph_data = NULL;
+    s_dataph_len  = 0;
+    s_rx_cnt      = 0;
+    s_result_cmd  = ATCMD_NUM;
+    memset(&s_cmd_result, 0, sizeof(s_cmd_result));
 
-    s_rx_count_en       = false;
-    s_rx_payload_bytes  = 0;
-    s_rx_frame_cnt      = 0;
+    /* The whole session is gone, not just one command: the data path drops any
+     * armed push and its half-reassembled inbound record. */
+    if (s_cmd_close_cb != NULL)
+    {
+        s_cmd_close_cb(closed_cmd, true);
+    }
+
+    /* Drop every queued command, reporting TIMEOUT to each bound callback first
+     * so no caller is stranded waiting on a command that was discarded. */
+    for (uint16_t guard = 0; at_cmd_queue.count > 0 && guard < 64; guard++)
+    {
+        T_AT_CMD_QUEUE *pkt = (T_AT_CMD_QUEUE *)os_queue_out(&at_cmd_queue);
+        if (pkt == NULL) { break; }
+
+        app_spi_atcmd_done_cb_t cb  = pkt->done_cb;
+        void                   *ctx = pkt->p_ctx;
+        os_mem_free(pkt);
+        if (cb != NULL)
+        {
+            /* Never sent, so it returned nothing: verdict only. */
+            T_AT_CMD_RESULT result = {.state = AT_CMD_RSP_STATE_TIMEOUT};
+            cb(&result, ctx);
+        }
+    }
+    spi_atcmd_queue_flush(at_cmd_queue.count);   /* anything a cb re-queued */
 
     APP_PRINT_INFO0("[wifi] app_spi_atcmd_reset: AT engine state cleared");
 }
@@ -1438,48 +1111,15 @@ void app_spi_atcmd_init(void)
         app_timer_reg_cb(spi_atcmd_timeout_cb, &atcmd_timer_id);
     }
 
-    app_spi_master_module_register(spi_atcmd_rcv_cb, 0);
+    os_queue_init(&at_cmd_queue);
+    s_rx_cnt     = 0;
+    s_cur_cmd    = ATCMD_NUM;
+    s_result_cmd = ATCMD_NUM;
 
-#if SPI_TCP_TP_TX_TASK
-    /* Create the queue before the task so the task's os_msg_recv() always has a
-     * valid handle, then spawn the dedicated SPI TX "blast" task. */
-    if (s_tp_tx_queue == NULL)
-    {
-        os_msg_queue_create(&s_tp_tx_queue, "spi_tp_tx_q",
-                            TP_TX_QUEUE_DEPTH, sizeof(T_TP_TX_MSG));
-    }
-    if (s_tp_tx_task == NULL)
-    {
-        os_task_create(&s_tp_tx_task, "spi_tp_tx", app_spi_tp_tx_task, NULL,
-                       TP_TX_TASK_STACK_SIZE, TP_TX_TASK_PRIORITY);
-    }
-    APP_PRINT_INFO0("[wifi] atcmd SPI TX blast task started");
-#endif
+    /* The frame dispatcher owns the SPI receive callback; the engine only claims
+     * the AT-text share of it. */
+    app_spi_rx_set_at_handler(spi_atcmd_rcv_cb);
+    app_spi_rx_init();
 
     APP_PRINT_INFO0("[wifi] atcmd module initialized (SPI Mode)");
-}
-
-void app_spi_atcmd_demo(uint8_t type)
-{
-    APP_PRINT_INFO0("app_spi_atcmd_demo");
-    switch ((T_ATCMD_TYPE)type)
-    {
-    case ATCMD_WLCONN:
-        {
-            APP_PRINT_INFO0("[wifi] atcmd  ATCMD_WLCONN ");
-            app_spi_atcmd_queue_fill(ATCMD_WLCONN, "ssid,mytest,pw,12345678\r\n");
-            app_spi_atcmd_trigger_send_flow();
-        }
-        break;
-    case ATCMD_WLDISCONN:
-        {
-            app_spi_atcmd_queue_fill(ATCMD_WLDISCONN, "\r\n");
-            app_spi_atcmd_trigger_send_flow();
-        }
-        break;
-
-    default:
-        break;
-    }
-
 }

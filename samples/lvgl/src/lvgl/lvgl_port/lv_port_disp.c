@@ -18,12 +18,21 @@
 #include "section.h"
 #include "dma_channel.h"
 #include "lcd_sh8601z_410_502_qspi.h"
+#include "rtl876x_nvic.h"
+#include "address_map.h"
+#if defined(__ZEPHYR__)
+#include <zephyr/irq.h>
+#include <zephyr/kernel.h>
+#include "rtl_lcdc.h"
+#include "vector_table.h"
+#endif
 
 /*********************
  *      DEFINES
  *********************/
 #define MY_DISP_HOR_RES    410
 #define MY_DISP_VER_RES    502
+#define LCD_TX_DONE_IRQ_PRIORITY 3
 #ifndef DRV_PIXEL_BITS
 #define DRV_PIXEL_BITS     LV_COLOR_DEPTH
 #endif
@@ -61,6 +70,9 @@
 /* Select active scheme by setting this macro */
 #define ACTIVE_DISPLAY_SCHEME SCHEME_PSRAM_DIRECT
 
+// Use semaphore
+#define LV_LCDC_SYNC_SEM_WAIT        1
+
 // Map scheme selection to LVGL render mode
 #if ACTIVE_DISPLAY_SCHEME == SCHEME_RAM_PARTIAL || ACTIVE_DISPLAY_SCHEME == SCHEME_RAM_PSRAM_PARTIAL
 #define LV_DISPLAY_RENDER_MODE LV_DISPLAY_RENDER_MODE_PARTIAL
@@ -95,6 +107,10 @@ void dma_copy_rect(const lv_area_t *area, uint8_t *color_p);
 void dma_wait_done(void);
 #endif
 
+#if ACTIVE_DISPLAY_SCHEME == SCHEME_PSRAM_DIRECT || ACTIVE_DISPLAY_SCHEME == SCHEME_PSRAM_FULL
+static lv_draw_buf_t spic3_draw_buf;
+#endif
+
 static void disp_init(void);
 
 static void disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map);
@@ -105,6 +121,10 @@ static void disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_ma
 static bool first_block = true;
 static uint32_t invalid_y_end = 0;
 static uint32_t last_invalid_y_end = 0;
+#if defined(__ZEPHYR__) && ACTIVE_DISPLAY_SCHEME == SCHEME_PSRAM_DIRECT && LV_LCDC_SYNC_SEM_WAIT
+static struct k_sem lcd_tx_done_sem;
+static volatile bool lcd_tx_pending;
+#endif
 /**********************
  *      MACROS
  **********************/
@@ -142,12 +162,20 @@ void lv_port_disp_init(void)
     lv_display_set_render_mode(disp, LV_DISPLAY_RENDER_MODE);
     lv_display_set_user_data(disp, (void *)SINGLE_PSRAM_BUFFER);
 #elif ACTIVE_DISPLAY_SCHEME == SCHEME_PSRAM_DIRECT || ACTIVE_DISPLAY_SCHEME == SCHEME_PSRAM_FULL
+    lv_color_format_t color_format = lv_display_get_color_format(disp);
+    uint32_t stride = lv_draw_buf_width_to_stride(MY_DISP_HOR_RES, color_format);
+    uint32_t buf_size = stride * MY_DISP_VER_RES;
     lv_draw_buf_t *buf1 = lv_draw_buf_create(MY_DISP_HOR_RES, MY_DISP_VER_RES,
-                                             lv_display_get_color_format(0), 0);
-    lv_draw_buf_t *buf2 = lv_draw_buf_create(MY_DISP_HOR_RES, MY_DISP_VER_RES,
-                                             lv_display_get_color_format(0), 0);
-    lv_display_set_draw_buffers(disp, buf1, buf2);
+                                             color_format, stride);
+    lv_result_t result = lv_draw_buf_init(&spic3_draw_buf, MY_DISP_HOR_RES,
+                                          MY_DISP_VER_RES, color_format, stride,
+                                          (void *)SPIC3_MEM_BASE, buf_size);
+    LV_ASSERT(result == LV_RESULT_OK);
+    lv_draw_buf_set_flag(&spic3_draw_buf, LV_IMAGE_FLAGS_MODIFIABLE);
+    lv_display_set_draw_buffers(disp, buf1, &spic3_draw_buf);
     lv_display_set_render_mode(disp, LV_DISPLAY_RENDER_MODE);
+    DBG_DIRECT("buf1 addr: 0x%08X, buf2 addr: 0x%08X, buf_size: %d", buf1->data, spic3_draw_buf.data,
+               buf_size);
 #endif
 
 }
@@ -156,10 +184,74 @@ void lv_port_disp_init(void)
  *   STATIC FUNCTIONS
  **********************/
 
+#if defined(__ZEPHYR__) && ACTIVE_DISPLAY_SCHEME == SCHEME_PSRAM_DIRECT && LV_LCDC_SYNC_SEM_WAIT
+static void lcd_tx_done_isr(const void *arg)
+{
+    LV_UNUSED(arg);
+
+    if (LCDC_GetINTStatus(LCDC_STATUS_TX_AUTO_DONE_INT) == SET)
+    {
+        LCDC_MaskINTConfig(LCDC_INT_MASK_TX_AUTO_DONE, ENABLE);
+        LCDC_ClearINTPendingBit(LCDC_CLR_TX_AUTO_DONE);
+        if (lcd_tx_pending)
+        {
+            k_sem_give(&lcd_tx_done_sem);
+        }
+    }
+}
+
+static void lcd_tx_sem_init(void)
+{
+    k_sem_init(&lcd_tx_done_sem, 0, 1);
+    lcd_tx_pending = false;
+
+    irq_connect_dynamic(Display_IRQn, LCD_TX_DONE_IRQ_PRIORITY, lcd_tx_done_isr, NULL, 0);
+    LCDC_MaskINTConfig(LCDC_INT_MASK_WAVEFORM_FINISH, ENABLE);
+    LCDC_MaskINTConfig(LCDC_INT_MASK_TEAR_TTRIGGER, ENABLE);
+    LCDC_MaskINTConfig(LCDC_INT_MASK_RX_AUTO_DONE, ENABLE);
+    LCDC_MaskINTConfig(LCDC_INT_MASK_RX_FIFO_OVERFLOW, ENABLE);
+    LCDC_MaskINTConfig(LCDC_INT_MASK_TX_FIFO_EMPTY, ENABLE);
+    LCDC_MaskINTConfig(LCDC_INT_MASK_TX_FIFO_OVERFLOW, ENABLE);
+    LCDC_MaskINTConfig(LCDC_INT_MASK_TX_FIFO_THRESHOLD, ENABLE);
+    LCDC_MaskINTConfig(LCDC_INT_MASK_TX_AUTO_DONE, ENABLE);
+    LCDC_ClearINTPendingBit(LCDC_CLR_TX_AUTO_DONE);
+    NVIC_ClearPendingIRQ(Display_IRQn);
+    irq_enable(Display_IRQn);
+}
+
+static void lcd_wait_previous_transfer(void)
+{
+    if (!lcd_tx_pending)
+    {
+        return;
+    }
+
+    (void)k_sem_take(&lcd_tx_done_sem, K_MSEC(1000));
+    rtk_lcd_hal_transfer_done();
+    lcd_tx_pending = false;
+}
+
+static void lcd_start_transfer(uint8_t *buf, uint32_t len)
+{
+    LCDC_MaskINTConfig(LCDC_INT_MASK_TX_AUTO_DONE, ENABLE);
+    k_sem_reset(&lcd_tx_done_sem);
+    LCDC_ClearINTPendingBit(LCDC_CLR_TX_AUTO_DONE);
+    NVIC_ClearPendingIRQ(Display_IRQn);
+
+    lcd_tx_pending = true;
+    rtk_lcd_hal_start_transfer(buf, len);
+
+    LCDC_MaskINTConfig(LCDC_INT_MASK_TX_AUTO_DONE, DISABLE);
+}
+#endif
+
 /*Initialize your display and the required peripherals.*/
 static void disp_init(void)
 {
     rtk_lcd_hal_init();
+#if defined(__ZEPHYR__) && ACTIVE_DISPLAY_SCHEME == SCHEME_PSRAM_DIRECT && LV_LCDC_SYNC_SEM_WAIT
+    lcd_tx_sem_init();
+#endif
 #if ACTIVE_DISPLAY_SCHEME == SCHEME_RAM_PSRAM_PARTIAL
     if (!GDMA_channel_request(&dma_channel_num, NULL, true))
     {
@@ -253,15 +345,23 @@ static void disp_flush(lv_display_t *disp_drv, const lv_area_t *area, uint8_t *p
     if (lv_disp_flush_is_last(disp_drv))
     {
         int32_t flush_y_end = LV_MAX(invalid_y_end, last_invalid_y_end) + 1;
+#if defined(__ZEPHYR__) && LV_LCDC_SYNC_SEM_WAIT
+        lcd_wait_previous_transfer();
+#else
         rtk_lcd_hal_transfer_done();
+#endif
         rtk_lcd_hal_set_window(0, 0, LV_HOR_RES, flush_y_end);
+#if defined(__ZEPHYR__) && LV_LCDC_SYNC_SEM_WAIT
+        lcd_start_transfer((uint8_t *)px_map, LV_HOR_RES * flush_y_end);
+#else
         rtk_lcd_hal_start_transfer((uint8_t *)px_map, LV_HOR_RES * flush_y_end);
+#endif
         last_invalid_y_end = invalid_y_end;
         invalid_y_end = 0;
     }
 
-    /*IMPORTANT!!!
-     *Inform the graphics library that you are ready with the flushing*/
+    /* The transfer continues in the background. The next frame waits for its
+     * TX_AUTO_DONE interrupt before programming the next window. */
     lv_display_flush_ready(disp_drv);
 }
 #elif ACTIVE_DISPLAY_SCHEME == SCHEME_PSRAM_FULL

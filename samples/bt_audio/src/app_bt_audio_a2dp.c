@@ -9,7 +9,7 @@
 #include "trace.h"
 #include "os_timer.h"
 #include "hw_tim.h"
-#include "console.h"
+#include "app_bt_audio_shell.h"
 #include "audio.h"
 #include "audio_route.h"
 #include "btm.h"

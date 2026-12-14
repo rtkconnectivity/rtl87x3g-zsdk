@@ -52,7 +52,8 @@
 &spi1_hs {
     status = "okay";
     pinctrl-0 = <&spi_pinmux>;
-    pinctrl-names = "default";
+    pinctrl-1 = <&spi_pinmux_park>;
+    pinctrl-names = "default", "bus-off";
 
     /* SPI1 GDMA handshakes: TX = 6, RX = 7 */
     dmas = <&dma0 0 6 0x16c21>, <&dma0 1 7 0x6c0a>; /* tx, rx */
@@ -76,6 +77,21 @@
                     <RTL87X3G_PSEL(HS_P4_5_SPI1_CSN,  PIN_SPI1_CSN,  DIR_OUT, DRV_HIGH, PULL_UP)>;
         };
     };
+
+    /* SPI1 bus parked (bus-off): pins back to SW mode so the 8711 sees an idle
+     * bus - CLK/MOSI driven low, CSN driven high (deselected), MISO an input
+     * with pull-up so it does not float while the 8711 is unpowered. The driver
+     * applies this at init and on WiFi power-down; the first transfer restores
+     * "default". No "sleep" state on purpose: PM suspend leaves the pins alone. */
+    spi_pinmux_park: spi_pinmux_park {
+        group1 {
+            psels = <RTL87X3G_PSEL(SW_MODE, PIN_SPI1_CLK,  DIR_OUT, DRV_LOW,  PULL_DOWN)>,
+                    <RTL87X3G_PSEL(SW_MODE, PIN_SPI1_MOSI, DIR_OUT, DRV_LOW,  PULL_DOWN)>,
+                    <RTL87X3G_PSEL(SW_MODE, PIN_SPI1_CSN,  DIR_OUT, DRV_HIGH, PULL_UP)>,
+                    <RTL87X3G_PSEL(SW_MODE, PIN_SPI1_MISO, DIR_IN,  DRV_LOW,  PULL_UP)>;
+        };
+    };
+
 };
 
 &dma0 {

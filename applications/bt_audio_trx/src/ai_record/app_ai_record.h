@@ -25,7 +25,7 @@ extern "C" {
 
 #if APP_AI_RECORD_PIN_FOR_EVB
 #if APP_AI_RECORD_PTA_SUPPORT
-#define PIN_WL_ACT                   P4_0 // P3_2
+#define PIN_WL_ACT                   P1_0 // P4_0 is UART2_RX on 8773GTP
 #define PIN_BT_ACT                   P3_3
 #define PIN_BT_STAT                  P3_4
 #endif
@@ -41,7 +41,7 @@ extern "C" {
 #define PIN_TOUCH_SLIDE_DETECT      P5_6
 #else
 #if APP_AI_RECORD_PTA_SUPPORT
-#define PIN_WL_ACT                   P4_0
+#define PIN_WL_ACT                   P1_0
 #define PIN_BT_ACT                   P2_6
 #define PIN_BT_STAT                  P2_7
 #endif
@@ -115,11 +115,6 @@ void app_ai_record_a2dp_check_resume(void);
 
 void app_ai_record_set_mode_cmd_handle(bool fast_mode);
 
-/** @brief Drive the external WiFi module's chip_en (and G-sensor) power pins
- *  high. Same pin logic as the CMD_AI_RECORD_WIFI_POWER_ON path; safe to call
- *  repeatedly. Callers that talk to a cold module must allow it boot time
- *  before issuing commands. */
-void app_ai_record_wifi_power_on(void);
 
 void app_ai_record_init(void);
 

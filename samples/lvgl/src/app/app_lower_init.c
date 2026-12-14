@@ -228,11 +228,11 @@ void app_system_lower_init(void)
     }
     if (fmc_flash_nor_clock_switch(FMC_SPIC_ID_0, 200, &spic0_freq))
     {
-        DBG_DIRECT("set flash clock 200M success");
+        DBG_DIRECT("set flash clock 200M success, actual %dMHz", spic0_freq);
     }
     else
     {
-        DBG_DIRECT("set flash clock 200M fail");
+        DBG_DIRECT("set flash clock 200M fail, actual %dMHz", spic0_freq);
     }
 
 
@@ -251,14 +251,14 @@ void app_system_lower_init(void)
     uint32_t spic1_freq = 0;
     if (fmc_psram_clock_switch(FMC_SPIC_ID_1, 280, &spic1_freq))
     {
-        DBG_DIRECT("WB OPI psram switch to 280MHz success!");
+        DBG_DIRECT("APM OPI psram switch to %d MHz success! actual %d", 280, spic1_freq);
     }
     else
     {
-        DBG_DIRECT("WB OPI psram switch to 280MHz fail!");
+        DBG_DIRECT("APM OPI psram switch to %dMHz fail! actual %d", 280, spic1_freq);
     }
 
-    if (fmc_psram_ap_memory_opi_init(FMC_SPIC_ID_3))
+    if (fmc_psram_winbond_opi_init(FMC_SPIC_ID_3))
     {
         DBG_DIRECT("APM OPI psram init success!");
     }
@@ -268,7 +268,7 @@ void app_system_lower_init(void)
     }
 
     uint32_t spic3_freq = 0;
-    if (fmc_psram_clock_switch(FMC_SPIC_ID_3, 280, &spic1_freq))
+    if (fmc_psram_clock_switch(FMC_SPIC_ID_3, 280, &spic3_freq))
     {
         DBG_DIRECT("APM OPI psram switch to %d MHz success! actual %d", 280, spic3_freq);
     }
@@ -276,7 +276,13 @@ void app_system_lower_init(void)
     {
         DBG_DIRECT("APM OPI psram switch to %dMHz fail! actual %d", 280, spic3_freq);
     }
-
+    uint32_t pll1_clk, pll2_clk, pll3_clk;
+    get_pllx_rate(CLK_SRC_PLL1, &pll1_clk); get_pllx_rate(CLK_SRC_PLL2, &pll2_clk);
+    get_pllx_rate(CLK_SRC_PLL3, &pll3_clk);
+    DBG_DIRECT("pll1 %dMHz, pll2 %dMHz, pll3 %dMHz", pll1_clk, pll2_clk, pll3_clk);
+    spic1_psram_speed_report();
+    spic3_psram_speed_report();
+    spic0_nor_flash_speed_report();
     app_mpu_config();
     return;
 }

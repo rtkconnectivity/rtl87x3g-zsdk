@@ -12,4 +12,37 @@
 menu "Realtek SDK"
 rsource "subsys/Kconfig"
 rsource "common/Kconfig"
+
+config RTK_POST_BUILD
+	bool "Package images after build"
+	default y
+	depends on SOC_SERIES_RTL87X3G
+	help
+	  Sign zephyr.bin, add the MP header and copy the build outputs to
+	  <application>/bin/. Only applications with an mp.ini are packaged.
+	  The bin sub-folder and name suffix "bankN" come from the first
+	  snippet whose name contains it, e.g. -S flash_4M_bank0.
+
+config RTK_POST_BUILD_APP_NAME
+	string "Base name of packaged images"
+	default "app"
+	depends on RTK_POST_BUILD
+	help
+	  Images are named <name>[_bankN].bin and <name>[_bankN]_MP-<version>.bin.
+
+config RTK_POST_BUILD_ECDSA_KEY
+	string "ECDSA private key for signing images"
+	default ""
+	depends on RTK_POST_BUILD
+	help
+	  P-256 private key in PEM format that prepend_header signs the
+	  image with. A relative path is taken from the application source
+	  directory. Empty uses the SDK default key
+	  tools/Gadgets/ecdsa_key.pem, which every SDK user has, so it is
+	  only meant for development. A secure chip only boots images
+	  signed with the key whose hash was programmed into it.
+	  Replacing the key file re-signs on the next build; a copy that
+	  keeps an older modification time (e.g. cp -p) needs a pristine
+	  build.
+
 endmenu

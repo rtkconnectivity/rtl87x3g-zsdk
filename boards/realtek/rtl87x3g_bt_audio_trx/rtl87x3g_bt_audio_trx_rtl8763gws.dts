@@ -128,19 +128,23 @@
 };
 
 &sdhc0 {
-    pin-group = <1>;
-    bus-width = <4>;
+	pin-group = <1>;
+	bus-width = <4>;
 	max-bus-freq = <50000000>;
-	/*P3_4       26  /*!< GPIOA6 */ 
-    pinctrl-0 = <&sdhc0_default>;
-    pinctrl-names = "default";
-    status = "ok";
+	/*P3_4       26  /*!< GPIOA6 */
+	pinctrl-0 = <&sdhc0_default>;
+	pinctrl-names = "default";
+	status = "disabled";
 	sdcard_disk0: sdcard_disk0 {
-		//compatible = "zephyr,sdmmc-disk";
+		compatible = "zephyr,sdmmc-disk";
+		status = "disabled";
+	};
+	emmc_disk0: emmc_disk0 {
 		compatible = "zephyr,mmc-disk";
-		status = "ok";
+		status = "disabled";
 	};
 };
+
 
 &i2c1 {
 	pinctrl-0 = <&i2c1_default>;

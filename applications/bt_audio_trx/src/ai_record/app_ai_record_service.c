@@ -209,6 +209,18 @@ T_SERVER_ID rt_srv_id_local = 0xFF;
 
 static P_FUN_RECORD_TRANS_SERVER_APP_CB p_fn_record_trans_service_cb = NULL;
 
+/* CCCD restored for a bonded peer while the link is still CONNECTING: the
+ * stack reports it with cid=0, before the ATT channel exists, so it cannot be
+ * resolved yet. The phone will not write the CCCD again (it already sees it
+ * enabled), so dropping it leaves notify off and every later command is
+ * discarded. Park it here and replay it once the link is resolvable. */
+static struct
+{
+    bool     valid;
+    uint16_t conn_handle;
+    uint16_t cccd_bits;
+} s_pending_cccd;
+
 /*============================================================================*
  *                              Internal Helpers
  *============================================================================*/
@@ -287,6 +299,78 @@ static inline uint8_t record_trans_log_chann(uint16_t chann_type)
     return LOG_CHANN_UNKNOWN;
 }
 
+/**
+ * @brief  Log a resolved CCCD update and forward it to the app callback.
+ */
+static void record_trans_cccd_dispatch(uint16_t conn_handle, uint16_t cid,
+                                       uint16_t chann_type, uint8_t conn_id,
+                                       uint16_t attrib_idx, uint16_t cccd_bits)
+{
+    T_RECORD_TRANS_CALLBACK_DATA callback_data;
+
+    APP_PRINT_INFO3("record_trans_cccd_update_cb: chann_type=%d, attrib_idx=%d, cccd_bits=0x%04x",
+                    record_trans_log_chann(chann_type), attrib_idx, cccd_bits);
+
+    if (attrib_idx != BLE_SERVICE_CHAR_RECORD_TRANS_NOTIFY_CCCD_INDEX)
+    {
+        return;
+    }
+
+    if (cccd_bits & GATT_CLIENT_CHAR_CONFIG_NOTIFY)
+    {
+        APP_PRINT_INFO0("record_trans_cccd_update_cb: NOTIFY ENABLED");
+    }
+    else
+    {
+        APP_PRINT_INFO0("record_trans_cccd_update_cb: NOTIFY DISABLED");
+    }
+
+    callback_data.link.conn_id                       = conn_id;
+    callback_data.link.conn_handle                   = conn_handle;
+    callback_data.link.cid                           = cid;
+    callback_data.link.chann_type                    = chann_type;
+    callback_data.msg_data.cccd.notification_index =
+        BLE_SERVICE_CHAR_RECORD_TRANS_NOTIFY_INDEX;
+    callback_data.msg_data.cccd.cccd_bits = cccd_bits;
+
+    if (p_fn_record_trans_service_cb)
+    {
+        p_fn_record_trans_service_cb(GATT_MSG_RECORD_TRANS_SERVER_CCCD_UPDATE,
+                                     (void *)&callback_data);
+    }
+}
+
+/**
+ * @brief  Replay a parked CCCD for @p conn_handle on channel @p cid.
+ *
+ * @retval true   nothing parked for this link, or it was delivered.
+ * @retval false  the link still cannot be resolved; the CCCD stays parked.
+ */
+static bool record_trans_replay_pending_cccd(uint16_t conn_handle, uint16_t cid)
+{
+    uint8_t  conn_id;
+    uint16_t chann_type;
+
+    if (!s_pending_cccd.valid || s_pending_cccd.conn_handle != conn_handle)
+    {
+        return true;
+    }
+
+    if (!record_trans_resolve_link(conn_handle, cid, &chann_type, &conn_id))
+    {
+        return false;
+    }
+
+    APP_PRINT_INFO3("record_trans_replay_pending_cccd: conn_handle=0x%04x cid=0x%04x "
+                    "cccd_bits=0x%04x", conn_handle, cid, s_pending_cccd.cccd_bits);
+
+    s_pending_cccd.valid = false;
+    record_trans_cccd_dispatch(conn_handle, cid, chann_type, conn_id,
+                               BLE_SERVICE_CHAR_RECORD_TRANS_NOTIFY_CCCD_INDEX,
+                               s_pending_cccd.cccd_bits);
+    return true;
+}
+
 /*============================================================================*
  *                              GATT Callbacks
  *============================================================================*/
@@ -335,12 +419,16 @@ static T_APP_RESULT record_trans_service_attr_write_cb(uint16_t conn_handle, uin
         return APP_RESULT_INVALID_VALUE_SIZE;
     }
 
+    /* Fallback if the CONNECTED-time replay could not resolve the link: the
+     * write proves the ATT channel is up, so enable notify before dispatch. */
+    (void)record_trans_replay_pending_cccd(conn_handle, cid);
+
     /* Build callback payload. p_value lifetime is the cb context only;
      * the app must copy if it wants to defer (see header doc). */
-    callback_data.conn_id              = conn_id;
-    callback_data.conn_handle          = conn_handle;
-    callback_data.cid                  = cid;
-    callback_data.chann_type           = chann_type;
+    callback_data.link.conn_id              = conn_id;
+    callback_data.link.conn_handle          = conn_handle;
+    callback_data.link.cid                  = cid;
+    callback_data.link.chann_type           = chann_type;
     callback_data.msg_data.write.p_value = p_value;
     callback_data.msg_data.write.length  = length;
 
@@ -363,43 +451,32 @@ static void record_trans_cccd_update_cb(uint16_t conn_handle, uint16_t cid,
 {
     uint8_t  conn_id;
     uint16_t chann_type;
-    T_RECORD_TRANS_CALLBACK_DATA callback_data;
 
     if (!record_trans_resolve_link(conn_handle, cid, &chann_type, &conn_id))
     {
+        if (cid == 0 && attrib_idx == BLE_SERVICE_CHAR_RECORD_TRANS_NOTIFY_CCCD_INDEX)
+        {
+            /* Bonded-peer CCCD restored before the ATT channel exists: park it
+             * for record_trans_service_le_connected() / the first write. */
+            s_pending_cccd.valid       = true;
+            s_pending_cccd.conn_handle = conn_handle;
+            s_pending_cccd.cccd_bits   = cccd_bits;
+            APP_PRINT_WARN2("record_trans_cccd_update_cb: link not ready, defer cccd_bits=0x%04x "
+                            "conn_handle=0x%04x", cccd_bits, conn_handle);
+            return;
+        }
         APP_PRINT_ERROR2("record_trans_cccd_update_cb: resolve failed, "
                          "conn_handle=0x%04x cid=0x%04x", conn_handle, cid);
         return;
     }
 
-    APP_PRINT_INFO3("record_trans_cccd_update_cb: chann_type=%d, attrib_idx=%d, cccd_bits=0x%04x",
-                    record_trans_log_chann(chann_type), attrib_idx, cccd_bits);
-
-    if (attrib_idx != BLE_SERVICE_CHAR_RECORD_TRANS_NOTIFY_CCCD_INDEX)
+    /* A fresh CCCD write supersedes anything parked for this link. */
+    if (s_pending_cccd.valid && s_pending_cccd.conn_handle == conn_handle)
     {
-        return;
+        s_pending_cccd.valid = false;
     }
 
-    if (cccd_bits & GATT_CLIENT_CHAR_CONFIG_NOTIFY)
-    {
-        APP_PRINT_INFO0("record_trans_cccd_update_cb: NOTIFY ENABLED");
-    }
-    else
-    {
-        APP_PRINT_INFO0("record_trans_cccd_update_cb: NOTIFY DISABLED");
-    }
-
-    callback_data.conn_id                       = conn_id;
-    callback_data.conn_handle                   = conn_handle;
-    callback_data.cid                           = cid;
-    callback_data.chann_type                    = chann_type;
-    callback_data.msg_data.notification_index = BLE_SERVICE_CHAR_RECORD_TRANS_NOTIFY_INDEX;
-
-    if (p_fn_record_trans_service_cb)
-    {
-        p_fn_record_trans_service_cb(GATT_MSG_RECORD_TRANS_SERVER_CCCD_UPDATE,
-                                     (void *)&callback_data);
-    }
+    record_trans_cccd_dispatch(conn_handle, cid, chann_type, conn_id, attrib_idx, cccd_bits);
 }
 
 /** @brief  Record-Trans Service Callback table */
@@ -456,6 +533,23 @@ bool record_trans_service_send_notification(uint16_t conn_handle, uint16_t cid,
                               BLE_SERVICE_CHAR_RECORD_TRANS_NOTIFY_INDEX,
                               p_data, data_len,
                               GATT_PDU_TYPE_NOTIFICATION);
+}
+
+void record_trans_service_le_connected(uint16_t conn_handle)
+{
+    if (!record_trans_replay_pending_cccd(conn_handle, L2C_FIXED_CID_ATT))
+    {
+        APP_PRINT_WARN1("record_trans_service_le_connected: conn_handle=0x%04x still not "
+                        "resolvable, cccd kept for first write", conn_handle);
+    }
+}
+
+void record_trans_service_le_disconnected(uint16_t conn_handle)
+{
+    if (s_pending_cccd.valid && s_pending_cccd.conn_handle == conn_handle)
+    {
+        s_pending_cccd.valid = false;
+    }
 }
 
 T_SERVER_ID record_trans_reg_srv(P_FUN_RECORD_TRANS_SERVER_APP_CB app_cb)

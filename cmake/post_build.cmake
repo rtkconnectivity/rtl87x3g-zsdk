@@ -4,85 +4,87 @@
 # SPDX-License-Identifier: LicenseRef-Realtek-5-Clause
 #
 
-#set property should be set before find_package(Zephyr) called
+# Internal: rtk_post_build_auto() is called by the realtek-app module
+# CMakeLists.txt for every application with an mp.ini, before
+# zephyr/CMakeLists.txt reads extra_post_build_commands.
+# Applications must not call rtk_post_build().
+# The packaging itself is done by script/rtk_build/post_build.py.
 
-# tool path set
-set(TOOLS_DIR "${CMAKE_CURRENT_LIST_DIR}/../tools")
-set(BIN_DIR "${CMAKE_BINARY_DIR}/../bin")
+include_guard(GLOBAL)
 
-# Detect OS and set appropriate tool paths
-if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
-    set(PREPEND_HEADER "${TOOLS_DIR}/Gadgets/prepend_header.exe")
-	set(MD5_SCRIPT "${TOOLS_DIR}/Gadgets/md5_generate.sh")
-elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
-    set(PREPEND_HEADER "${TOOLS_DIR}/Gadgets/prepend_header")
-	set(MD5_SCRIPT "${TOOLS_DIR}/Gadgets/md5_generate.sh")
-elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
-    set(PREPEND_HEADER "${TOOLS_DIR}/Gadgets/prepend_header_mac/prepend_header")
-    set(MD5_SCRIPT "${TOOLS_DIR}/Gadgets/md5_generate_mac.sh")
-else()
-    message(WARNING "Unsupported OS: ${CMAKE_HOST_SYSTEM_NAME}, using Linux tools")
-    set(PREPEND_HEADER "${TOOLS_DIR}/Gadgets/prepend_header")
-endif()
+set(RTK_POST_BUILD_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/../script/rtk_build/post_build.py")
 
-set(ECDSA_KEY "${TOOLS_DIR}/Gadgets/ecdsa_key.pem")
-set(MP_INI "${CMAKE_BINARY_DIR}/../mp.ini")
-set(VERSION_H "${CMAKE_BINARY_DIR}/../VERSION")
-#set(MD5_SCRIPT "${TOOLS_DIR}/Gadgets/md5_generate.sh")
-set(VERSION_GEN "${TOOLS_DIR}/Gadgets/version_gen_config.sh")
-
-set(ZEPHYR_BIN "${CMAKE_BINARY_DIR}/zephyr/zephyr.bin")
-set(ZEPHYR_LST "${CMAKE_BINARY_DIR}/zephyr/zephyr.lst")
-set(ZEPHYR_MAP "${CMAKE_BINARY_DIR}/zephyr/zephyr.map")
-set(ZEPHYR_TRACE "${CMAKE_BINARY_DIR}/zephyr/realtek_log.trace")
-set(ZEPHYR_ELF "${CMAKE_BINARY_DIR}/zephyr/zephyr.elf")
-set(ZEPHYR_CONFIG "${CMAKE_BINARY_DIR}/zephyr/.config")
-set(ZEPHYR_DTS "${CMAKE_BINARY_DIR}/zephyr/zephyr.dts")
-
-# rtk_post_build([APP_NAME <name>] [BANK <bank>])
-#   APP_NAME : output file base name, default is "app"
-#   BANK     : optional sub-folder under bin/ (e.g. bank0, bank1)
+# Kept so applications that still call it build, with a warning.
+# Packaging is configured by CONFIG_RTK_POST_BUILD* only, the arguments are ignored.
 function(rtk_post_build)
-  cmake_parse_arguments(RTK_PB "" "APP_NAME;BANK" "" ${ARGN})
-
-  # Default app name
-  if(NOT RTK_PB_APP_NAME)
-    set(RTK_PB_APP_NAME "app")
-  endif()
-
-  # Output directory: bin/<BANK>/ or bin/
-  if(RTK_PB_BANK)
-    set(OUT_DIR "${BIN_DIR}/${RTK_PB_BANK}")
-    set(OUT_NAME "${RTK_PB_APP_NAME}_${RTK_PB_BANK}")
-  else()
-    set(OUT_DIR "${BIN_DIR}")
-    set(OUT_NAME "${RTK_PB_APP_NAME}")
-  endif()
-
-  set(OUT_BIN    "${OUT_DIR}/${OUT_NAME}.bin")
-  set(OUT_MP_BIN "${OUT_DIR}/${OUT_NAME}_MP.bin")
-  set(OUT_LST    "${OUT_DIR}/${OUT_NAME}.lst")
-  set(OUT_MAP    "${OUT_DIR}/${OUT_NAME}.map")
-  set(OUT_TRACE  "${OUT_DIR}/${OUT_NAME}.trace")
-  set(OUT_ELF    "${OUT_DIR}/${OUT_NAME}.elf")
-  set(OUT_CONFIG "${OUT_DIR}/${OUT_NAME}.config")
-  set(OUT_DTS    "${OUT_DIR}/${OUT_NAME}.dts")
-
-  set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
-    COMMAND echo "============start post build=============="
-    COMMAND ${CMAKE_COMMAND} -E remove_directory "${OUT_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${OUT_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy "${ZEPHYR_BIN}" "${OUT_BIN}"
-    COMMAND "${PREPEND_HEADER}" /app_code "${OUT_BIN}" /ecdsa "${ECDSA_KEY}"
-    COMMAND "${PREPEND_HEADER}" /app_code "${OUT_BIN}" /mp_ini "${MP_INI}"
-    COMMAND bash "${MD5_SCRIPT}" "${OUT_MP_BIN}" "${VERSION_H}"
-    COMMAND ${CMAKE_COMMAND} -E copy "${ZEPHYR_LST}" "${OUT_LST}"
-    COMMAND ${CMAKE_COMMAND} -E copy "${ZEPHYR_MAP}" "${OUT_MAP}"
-    COMMAND ${CMAKE_COMMAND} -E copy "${ZEPHYR_TRACE}" "${OUT_TRACE}"
-    COMMAND ${CMAKE_COMMAND} -E copy "${ZEPHYR_ELF}" "${OUT_ELF}"
-    COMMAND ${CMAKE_COMMAND} -E copy "${ZEPHYR_CONFIG}" "${OUT_CONFIG}"
-    COMMAND ${CMAKE_COMMAND} -E copy "${ZEPHYR_DTS}" "${OUT_DTS}"
-    COMMAND echo "============post build finished==========="
-  )
+  message(WARNING "[POST BUILD] rtk_post_build(${ARGN}) is ignored, packaging runs "
+    "automatically for applications with an mp.ini. Remove the call from "
+    "${CMAKE_SOURCE_DIR}/CMakeLists.txt and set CONFIG_RTK_POST_BUILD_APP_NAME "
+    "if the image name is not \"app\".")
 endfunction()
 
+# Register post build for the current application from Kconfig and snippets:
+#   APP_NAME : CONFIG_RTK_POST_BUILD_APP_NAME
+#   BANK     : "bankN" taken from the first snippet whose name contains it,
+#              e.g. -S flash_4M_bank0 -> bank0. The image goes to bin/bankN/,
+#              which is cleaned entirely; without bank only the files in bin/
+#              are removed, so bin/bankN/ is kept.
+function(rtk_post_build_auto)
+  if(NOT CONFIG_RTK_POST_BUILD)
+    return()
+  endif()
+  set(app_dir "${APPLICATION_SOURCE_DIR}")
+  if(NOT EXISTS "${app_dir}/mp.ini")
+    return()
+  endif()
+
+  # Empty means the SDK default key, chosen by post_build.py
+  set(key_args "")
+  if(NOT CONFIG_RTK_POST_BUILD_ECDSA_KEY STREQUAL "")
+    get_filename_component(key "${CONFIG_RTK_POST_BUILD_ECDSA_KEY}" ABSOLUTE BASE_DIR "${app_dir}")
+    set(key_args --ecdsa-key ${key})
+    message(STATUS "[POST BUILD] signing with ${key}")
+    # The post build commands only run when zephyr_final relinks; a newer key
+    # file re-runs cmake, which relinks it, so the image is re-signed
+    if(EXISTS "${key}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${key})
+    endif()
+  endif()
+
+  # Fail at configure time rather than after linking, e.g. arm64-only tool on an
+  # Intel Mac or a missing key
+  execute_process(COMMAND ${PYTHON_EXECUTABLE} ${RTK_POST_BUILD_SCRIPT} check ${key_args}
+    RESULT_VARIABLE result ERROR_VARIABLE err ERROR_STRIP_TRAILING_WHITESPACE)
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "${err}")
+  endif()
+
+  set(bank "")
+  foreach(snippet ${SNIPPET})
+    if(snippet MATCHES "bank[0-9]+")
+      set(bank "${CMAKE_MATCH_0}")
+      break()
+    endif()
+  endforeach()
+
+  set(name "${CONFIG_RTK_POST_BUILD_APP_NAME}")
+  if(bank)
+    set(out_dir "${app_dir}/bin/${bank}")
+    set(name "${name}_${bank}")
+    set(clean_all --clean-all)
+  else()
+    set(out_dir "${app_dir}/bin")
+  endif()
+  message(STATUS "[POST BUILD] ${out_dir}/${name}_MP-*.bin")
+
+  set_property(GLOBAL APPEND PROPERTY extra_post_build_commands
+    COMMAND ${PYTHON_EXECUTABLE} ${RTK_POST_BUILD_SCRIPT} package
+      --build-dir ${CMAKE_BINARY_DIR}/zephyr
+      --out-dir ${out_dir}
+      --name ${name}
+      --mp-ini ${app_dir}/mp.ini
+      --version-file ${app_dir}/VERSION
+      ${key_args}
+      ${clean_all}
+  )
+endfunction()

@@ -74,7 +74,9 @@ typedef enum
 
 /* Buffer sizing --------------------------------------------------------- */
 #ifndef WIFI_UPLOAD_CHUNK_CAP
-#define WIFI_UPLOAD_CHUNK_CAP          2000
+/* Fit one 2048 B SDIO TX BD like the TP test (2048 - 44 per pkt),
+ * minus 4 B frame prefix and 13 B chunk header. */
+#define WIFI_UPLOAD_CHUNK_CAP          (2048 - 44 - 4 - 13)
 #endif
 #ifndef WIFI_UPLOAD_PATH_MAX
 #define WIFI_UPLOAD_PATH_MAX           256

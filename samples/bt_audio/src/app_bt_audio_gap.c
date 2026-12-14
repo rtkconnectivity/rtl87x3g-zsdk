@@ -6,7 +6,7 @@
 
 #include <string.h>
 #include "trace.h"
-#include "console.h"
+#include "app_bt_audio_shell.h"
 #include "btm.h"
 #include "gap_br.h"
 #include "bt_bond.h"

@@ -149,7 +149,10 @@
     pinctrl-names = "default";
     status = "disabled";
 	sdcard_disk0: sdcard_disk0 {
-		//compatible = "zephyr,sdmmc-disk";
+		compatible = "zephyr,sdmmc-disk";
+		status = "disabled";
+	};
+	emmc_disk0: emmc_disk0 {
 		compatible = "zephyr,mmc-disk";
 		status = "disabled";
 	};

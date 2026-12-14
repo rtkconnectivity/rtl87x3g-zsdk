@@ -55,19 +55,9 @@ bool app_send_msg_to_wifi_8711_task(T_WIFI_8711_MSG *p_msg);
  */
 void wifi_8711_init(void);
 
-/**
- * @brief Power the external 8711 Wi-Fi IC on by driving WIFI_EN (P0_0) high.
- *
- *  8773GTP record-pen wiring: the 8711's CHIP_EN is tied to 3V3 (asserted with
- *  system power, no MCU control), so WIFI_EN is the only software power gate.
- *  This only toggles the pin (fast, non-blocking); the module needs ~2s to boot
- *  afterwards, so the caller must wait before issuing the first AT command
- *  (see the CMD_WIFI_CONNECT bring-up path). Idempotent.
- */
-void wifi_8711_power_on(void);
-
-/** @brief Power the 8711 down by driving WIFI_EN (P0_0) low. */
+void wifi_8711_power_on(void *p_arg);
 void wifi_8711_power_down(void);
+
 
 #ifdef __cplusplus
 }

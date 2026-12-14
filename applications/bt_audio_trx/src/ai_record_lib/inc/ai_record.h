@@ -352,8 +352,6 @@ void ai_record_cmd_get_file_cnt(uint16_t *snapshot_cnt, uint16_t *video_cnt);
 
 uint8_t ai_record_cmd_ai_update_wifi_handle(uint8_t *p_data);
 
-void ai_cmd_wifi_atevt_handle(uint16_t at_evt, uint8_t *p_data, uint16_t length);
-
 /**
  * ai_record.h
  *

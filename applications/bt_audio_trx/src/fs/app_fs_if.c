@@ -19,13 +19,65 @@ typedef enum
     APP_TIMER_DISK_POWER_DOWN,
 } T_APP_DISK_TIMER;
 
-#define POWER_DOWN_DISK_TIME                                3500 //3s 
+#define POWER_DOWN_DISK_TIME                                3500 //3s
+
+const char *g_fatfs_disk_name = NULL;
+const char *g_audio_file_path = NULL;
 
 static struct fs_mount_t mp_fatfs =
 {
     .type = FS_FATFS,
-    .mnt_point = FATFS_ROOT_PATH,
+    .mnt_point = NULL,              /* assigned at runtime by detect_and_select_disk() */
+    .flags = FS_MOUNT_FLAG_USE_DISK_ACCESS,
 };
+
+static bool audio_fs_mounted = false;
+
+static const char *detect_and_select_disk(void)
+{
+    static const char *const disk_candidates[] =
+    {
+#if defined(CONFIG_DISK_DRIVER_MMC)
+        FATFS_DISK_NAME_EMMC,
+#endif
+#if defined(CONFIG_DISK_DRIVER_SDMMC)
+        FATFS_DISK_NAME_SD,
+#endif
+    };
+    static char root_path[16];
+    static char audio_path[32];
+    const char *disk = NULL;
+
+    for (int i = 0; i < ARRAY_SIZE(disk_candidates); i++)
+    {
+        int ret = disk_access_init(disk_candidates[i]);
+
+        if (ret == 0)
+        {
+            disk = disk_candidates[i];
+            APP_PRINT_INFO1("detect: disk detected, disk=%s", TRACE_STRING(disk));
+            break;
+        }
+
+        APP_PRINT_INFO2("detect: disk %s init failed (ret=%d), trying next",
+                        TRACE_STRING(disk_candidates[i]), ret);
+    }
+
+    if (disk == NULL)
+    {
+        APP_PRINT_WARN0("detect: no matching disk available");
+        return NULL;
+    }
+
+    snprintf(root_path, sizeof(root_path), "/%s:", disk);
+    snprintf(audio_path, sizeof(audio_path), "/%s:/audio/", disk);
+    g_fatfs_disk_name = disk;
+    g_audio_file_path = audio_path;
+    mp_fatfs.mnt_point = root_path;
+    mp_fatfs.storage_dev = (void *)disk;
+
+    return disk;
+}
 
 void app_fs_if_report_file_name(T_FILE_HANDLE *fil_hdl)
 {
@@ -44,18 +96,22 @@ void app_fs_if_report_file_name(T_FILE_HANDLE *fil_hdl)
     app_report_event(CMD_PATH_UART, EVENT_FS_FILE_INFO, 0, rpt, full_len + 1);
 }
 
-static bool audio_fs_mounted = false;
-
 void app_fs_if_list_files(const char *filter_ext, FileFoundCallback cb, void *context)
 {
     struct fs_dir_t dirp;
     struct fs_dirent entry;
     int res;
 
-    APP_PRINT_INFO1("app_fs_if_list_files: Listing files in %s ---", TRACE_STRING(AUDIO_FILE_PATH));
+    if (g_audio_file_path == NULL)
+    {
+        APP_PRINT_WARN0("app_fs_if_list_files: no disk mounted");
+        return;
+    }
+
+    APP_PRINT_INFO1("app_fs_if_list_files: Listing files in %s ---", TRACE_STRING(g_audio_file_path));
 
     fs_dir_t_init(&dirp);
-    res = fs_opendir(&dirp, AUDIO_FILE_PATH);
+    res = fs_opendir(&dirp, g_audio_file_path);
     if (res)
     {
         APP_PRINT_ERROR1("app_fs_if_list_files: opendir failed: %d", res);
@@ -89,6 +145,14 @@ int app_fs_mkfs_mount(void)
 {
     int res = 0;
 
+    if (g_fatfs_disk_name == NULL)
+    {
+        if (detect_and_select_disk() == NULL)
+        {
+            return -1;
+        }
+    }
+
     fs_deinit(&mp_fatfs);
 
     if (mp_fatfs.fs_data == NULL)
@@ -100,7 +164,6 @@ int app_fs_mkfs_mount(void)
         }
     }
 
-    /* format "0:" */
     res = fs_mkfs(mp_fatfs.type, (uintptr_t)mp_fatfs.mnt_point, 0, 0);
     if (res != 0)
     {
@@ -206,15 +269,24 @@ T_FILE_HANDLE *app_fs_open_file_with_timestamp(const char *file_name, uint8_t mo
 T_FILE_HANDLE *app_fs_open_file(const char *fil_name, uint8_t mode)
 {
     int res = 0;
-
     char *full_file_path;
-    char *dir_path = (char *)AUDIO_FILE_PATH;
-    uint16_t total_len = strlen(fil_name) + strlen(dir_path) + 2; // for '/' and '\0'
+    char *dir_path;
+    uint16_t total_len;
+    T_FILE_HANDLE *fil_hdl;
+
+    if (g_audio_file_path == NULL)
+    {
+        APP_PRINT_WARN0("app_fs_open_file: no disk mounted");
+        return NULL;
+    }
+
+    dir_path = (char *)g_audio_file_path;
+    total_len = strlen(fil_name) + strlen(dir_path) + 2; // for '/' and '\0'
 
     full_file_path = os_mem_zalloc(RAM_TYPE_DATA_ON, total_len);
     snprintf(full_file_path, total_len, "%s%s", dir_path, fil_name);
 
-    T_FILE_HANDLE *fil_hdl = os_mem_alloc(RAM_TYPE_DATA_ON, sizeof(T_FILE_HANDLE));
+    fil_hdl = os_mem_alloc(RAM_TYPE_DATA_ON, sizeof(T_FILE_HANDLE));
     if (fil_hdl == NULL)
     {
         os_mem_free(full_file_path);
@@ -359,7 +431,14 @@ int app_fs_unlink_file(const char *filename)
 {
     int res = 0;
     char *full_file_path;
-    char *dir_path = (char *)AUDIO_FILE_PATH;
+    char *dir_path;
+
+    if (g_audio_file_path == NULL)
+    {
+        APP_PRINT_WARN0("app_fs_unlink_file: no disk mounted");
+        return -1;
+    }
+    dir_path = (char *)g_audio_file_path;
     uint16_t total_len = strlen(filename) + strlen(dir_path) + 2; // for '/' and '\0'
 
     full_file_path = os_mem_zalloc(RAM_TYPE_DATA_ON, total_len);
@@ -401,7 +480,13 @@ int32_t app_fs_init(void)
 {
     uint8_t status = FS_STATUS_MOUNT_OK;
 
-    APP_PRINT_INFO1("AUDIO_FILE_PATH is %s", TRACE_STRING(AUDIO_FILE_PATH));
+    if (detect_and_select_disk() == NULL)
+    {
+        APP_PRINT_WARN0("app_fs_init: slot empty, no filesystem");
+        return 0;
+    }
+
+    APP_PRINT_INFO1("AUDIO_FILE_PATH is %s", TRACE_STRING(g_audio_file_path));
     if (fs_init(&mp_fatfs) != 0)
     {
         APP_PRINT_ERROR1("app fs mount disk error: disk root path %s", TRACE_STRING(mp_fatfs.mnt_point));
@@ -412,7 +497,7 @@ int32_t app_fs_init(void)
         return -1;
     }
     audio_fs_mounted = true;
-    app_fs_create_folder(AUDIO_FILE_PATH);
+    app_fs_create_folder(g_audio_file_path);
 #if F_APP_FS_FORMAT_SUPPORT
     app_report_event(CMD_PATH_UART, EVENT_FS_MOUNT_STATUS, 0, &status, sizeof(status));
 #endif
@@ -483,7 +568,7 @@ int32_t app_fs_format(uint32_t opt)
     }
 
     audio_fs_mounted = true;
-    app_fs_create_folder(AUDIO_FILE_PATH);
+    app_fs_create_folder(g_audio_file_path);
     APP_PRINT_INFO0("app_fs_format: format and mount ok");
 
     status = FS_STATUS_FORMAT_OK;

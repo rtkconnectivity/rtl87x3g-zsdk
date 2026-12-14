@@ -16,8 +16,8 @@
 		zephyr,itcm = &itcm;
 		zephyr,flash = &flash;
 		zephyr,code-partition = &bank_app_partition;
-//		zephyr,console = &uart2;
-//		zephyr,shell-uart = &uart2;
+	//		zephyr,console = &uart2;
+	//		zephyr,shell-uart = &uart2;
 		zephyr,flash-controller = &fmc;
 	};
 	/* These aliases are used by soc.c */
@@ -107,17 +107,17 @@
 			label = "vp_data-image";
 			reg = <0x3B1000 DT_SIZE_K(200)>;
 		};
-		
+
 		ftl_region: partition@3e3000 {
 			label = "realtek-ftl-region";
-			reg = <0x3e3000 DT_SIZE_K(84)>; 
+			reg = <0x3e3000 DT_SIZE_K(84)>;
 		};
-		
+
 		bkp_data2: partition@3f8000 {
 			label = "BKP-DATA2";
 			reg = <0x3f8000 DT_SIZE_K(8)>;
 		};
-		
+
 		app_defined_region: partition@3fA000 {
 			label = "APP-Defined-Region";
 			reg = <0x3fA000 DT_SIZE_K(24)>;
@@ -126,19 +126,24 @@
 };
 
 &sdhc0 {
-    pin-group = <1>;
-    bus-width = <4>;
+	pin-group = <1>;
+	bus-width = <4>;
 	max-bus-freq = <50000000>;
-	/*P3_4       26  /*!< GPIOA6 */ 
-    pinctrl-0 = <&sdhc0_default>;
-    pinctrl-names = "default";
-    status = "ok";
+	/*P3_4       26  /*!< GPIOA6 */
+	pinctrl-0 = <&sdhc0_default>;
+	pinctrl-names = "default";
+	status = "disabled";
 	sdcard_disk0: sdcard_disk0 {
-		//compatible = "zephyr,sdmmc-disk";
+		compatible = "zephyr,sdmmc-disk";
+		status = "disabled";
+	};
+	emmc_disk0: emmc_disk0 {
 		compatible = "zephyr,mmc-disk";
-		status = "ok";
+		status = "disabled";
 	};
 };
+
+
 
 &i2c1 {
 	pinctrl-0 = <&i2c1_default>;

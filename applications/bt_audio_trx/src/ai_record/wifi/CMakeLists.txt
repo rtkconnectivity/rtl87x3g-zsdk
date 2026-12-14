@@ -6,14 +6,6 @@
 
 message(STATUS "CMAKELIST FOLDER: ${CMAKE_CURRENT_SOURCE_DIR}")
 
-# wifi_transport.h/.c is in the shared wifi_8711 directory (used by both SPI and
-# UART Wi-Fi transports). Add the include path and source so UART-only builds
-# (e.g. rtl8783gbf) can find/compile it even when CONFIG_WIFI_8711 is not set.
-target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../wifi_8711)
-target_sources(app PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../wifi_8711/wifi_transport.c
-)
-
 # Sources compiled for all WiFi-capable boards
 target_sources(app PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/wifi_app.c
@@ -31,6 +23,3 @@ if (CONFIG_APP_WIFI_SDIO)
         ${CMAKE_CURRENT_SOURCE_DIR}/wifi_file_upload.c
     )
 endif()
-
-
-

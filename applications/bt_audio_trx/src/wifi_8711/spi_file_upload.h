@@ -97,7 +97,7 @@ typedef enum
 
 #ifndef SPI_UPLOAD_CHUNK_CAP
 /** @brief Maximum payload bytes per data chunk. The whole SPI frame
- *         [AT(2)][tcp_len(2)][AA-hdr(6)][chunk-hdr(11)][data][CRC(4)] must be
+ *         [AT(2)][tcp_len(2)][AA-hdr(6)][chunk-hdr(11)][data][Cksum(4)] must be
  *         <= SPI_XMIT_SIZE(16384), so data <= 16384-25 = 16359. Filling the
  *         frame (16359) makes each upload frame the same on-wire size as the
  *         tp_test blast (16376-byte SPI payload) and minimises frame count. */
@@ -150,12 +150,10 @@ int  spi_file_upload_init(const T_SPI_UPLOAD_CFG *cfg);
 void spi_file_upload_deinit(void);
 
 /**
- * @brief  Process an inbound TCP data frame from the Wi-Fi IC.
- *         Called from the SPI AT engine's spi_atcmd_rcv_cb() when a
- *         frame with FrameType=0x01 (TCP data) arrives.
- *
- *         Frame payload (after [AT][Len][FrameType=0x01]) is the standard
- *         [0xAA][Seq][Len:2 LE][Cmd_ID:2 LE][Params...] protocol frame.
+ * @brief  Process inbound TCP data from the Wi-Fi IC. Fed by the data path as it
+ *         unwraps each "[$][SKT][DATA]" record (app_wifi_data_path.c).
+ * @note   Expects one whole [0xAA][Seq][Len:2 LE][Cmd_ID:2 LE][Params...] frame
+ *         per call; the data path reassembles frames split across records.
  *
  * @param  frame      Pointer to the TCP data frame payload.
  * @param  frame_len  Length of the frame payload in bytes.
@@ -163,17 +161,6 @@ void spi_file_upload_deinit(void);
  */
 bool spi_file_upload_on_tcp_rx(const uint8_t *frame, uint16_t frame_len);
 
-/**
- * @brief  Called when an AT+SKTSENDRAW completes successfully ("OK").
- *         Triggers upload_tick() to send the next file chunk.
- */
-void spi_file_upload_on_sendraw_ok(void);
-
-/**
- * @brief  Called when an AT+SKTSENDRAW completes with "ERROR".
- *         Triggers error handling / retry.
- */
-void spi_file_upload_on_sendraw_error(void);
 
 /** @return true if the module was successfully initialised. */
 bool spi_file_upload_is_ready(void);

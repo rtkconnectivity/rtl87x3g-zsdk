@@ -83,6 +83,12 @@ static struct gpio_callback s2m_cb_data;
 static struct spi_dt_spec spi_spec = SPI_DT_SPEC_GET(SPI_NODE,
                                                      SPI_OP_MODE_MASTER | SPI_WORD_SET(8) | SPI_LINES_SINGLE,
                                                      0);
+/* Bus-off spec (frequency forced to 0 in app_spi_master_deinit()). It must be a
+ * separate struct: the driver tracks its active config by pointer, so the next
+ * transfer on spi_spec reconfigures the bus and restores the default pins. */
+static struct spi_dt_spec spi_spec_off = SPI_DT_SPEC_GET(SPI_NODE,
+                                                         SPI_OP_MODE_MASTER | SPI_WORD_SET(8) | SPI_LINES_SINGLE,
+                                                         0);
 
 /*TX Buffer: deep ring buffer (PSRAM-backed) --------------------------------- *
  * Outgoing frames are cached in a single ring buffer instead of the old 2-slot
@@ -91,7 +97,7 @@ static struct spi_dt_spec spi_spec = SPI_DT_SPEC_GET(SPI_NODE,
  * master-side RingBuffer pattern of the atcmd_host_spi example.
  *
  * Each enqueued frame is stored as a record: a 2-byte little-endian length
- * prefix followed by the already-framed packet bytes ([AT][len][data][CRC]).
+ * prefix followed by the already-framed packet bytes ([AT][len][data][Cksum]).
  * The trigger handler pops exactly one record per SPI transaction into
  * tx_dma_buf, so one logical frame still maps to one SPI transfer (the slave
  * protocol is unchanged). The ring storage and the in-flight DMA buffer live in
@@ -132,6 +138,14 @@ static P_SPI_PARSER rgs_parser_cb = NULL;
 
 /*SPI State*/
 static atomic_t master_idle = ATOMIC_INIT(1);
+static atomic_t s2m_trigger_pending = ATOMIC_INIT(0);
+static atomic_t s_bus_off = ATOMIC_INIT(0);
+static K_MUTEX_DEFINE(s_bus_lock);
+/* 1 while an async transfer is submitted and its spi_done_cb has not run yet */
+static atomic_t s_xfer_busy = ATOMIC_INIT(0);
+/* Bound for app_spi_master_deinit() to wait out the frame on the wire (a 16K
+ * frame takes ~2.6ms at 50MHz); past it the completion is treated as lost. */
+#define SPI_DEINIT_XFER_WAIT_MS     100
 struct spi_cb_ctx
 {
     int rx_idx;
@@ -278,20 +292,34 @@ void app_spi_master_rx_parser(void *rx_ctx)
 
 static void trigger_next_tx(void)
 {
-    /* Hold off DLPS while a transfer is in flight: take the per-transfer XFER
-     * lock here and release it only when the pump goes idle (spi_done_cb with an
-     * empty ring, or the transceive-error path).
-     *
-     * The lock is refcounted through app_spi_disable_dlps/_enable_dlps (see
-     * app_spi_common.c), so during a TP blast the blast-session lock keeps the
-     * hardware APP_DLPS_ENTER_CHECK_SPI bit held continuously and this per-frame
-     * XFER churn never actually re-allows DLPS mid-stream. That closes the old
-     * hole where parsing frame N's RX cleared a single-bit lock that frame N+1's
-     * trigger had just set, letting a DLPS wake reconfigure the SPI1 master clock
-     * under the in-flight DMA and lose the completion callback. */
+    /* The s_bus_off check and the XFER take + m2s raise form one irq-locked
+     * section, matched by the irq-locked s_bus_off set in app_spi_master_deinit().
+     * Callers reach here from task context (send_raw_data / send_prefilled /
+     * rx_parser) and from spi_done_cb (ISR), so a mutex cannot be used. Without
+     * it a producer that passed the check could be preempted by deinit and then
+     * re-take XFER and raise m2s after the bus is off - DLPS would never be
+     * allowed again. Either the take happens first and deinit releases it, or
+     * the flag is seen and nothing is taken. */
+    unsigned int key = irq_lock();
+    if (atomic_get(&s_bus_off))
+    {
+        irq_unlock(key);
+        /* Bus is off: do not raise m2s. Callers already took master_idle and
+         * (from spi_done_cb) may still hold XFER, so drop both, and hand a
+         * pending prefill buffer back so the producer cannot block forever. */
+        atomic_set(&master_idle, 1);
+        app_spi_enable_dlps(APP_SPI_XFER_BIT);
+        if (s_prefill_len)
+        {
+            s_prefill_len = 0;
+            k_sem_give(&s_tx_buf_free);
+        }
+        return;
+    }
     app_spi_disable_dlps(APP_SPI_XFER_BIT);
-    APP_PRINT_TRACE1("trigger_next_tx: queued %u bytes", ring_buf_size_get(&tx_ring));
     m2s_gpio_set_level(SPI_GPIO_STATE_ACTIVE);
+    irq_unlock(key);
+    APP_PRINT_TRACE1("trigger_next_tx: queued %u bytes", ring_buf_size_get(&tx_ring));
 #if SPI_TP_PROFILE
     {
         uint32_t now = k_cycle_get_32();
@@ -306,6 +334,8 @@ static void spi_done_cb(const struct device *dev, int result, void *data)
 {
     struct spi_cb_ctx *ctx = (struct spi_cb_ctx *)data;
     int rx_idx = ctx->rx_idx;
+
+    atomic_set(&s_xfer_busy, 0);
 
 #if SPI_TP_PROFILE
     /* Fold this frame's phase timestamps into the running average. Guarded on a
@@ -410,9 +440,43 @@ static void spi_done_cb(const struct device *dev, int result, void *data)
     }
 }
 
+static uint8_t send_raw_data_trigger_locked(void);
+
 uint8_t app_spi_master_send_raw_data_trigger(void)
 {
+    /* serialise against app_spi_master_deinit() (see s_bus_off) */
+    k_mutex_lock(&s_bus_lock, K_FOREVER);
+    uint8_t ret = send_raw_data_trigger_locked();
+    k_mutex_unlock(&s_bus_lock);
+    return ret;
+}
+
+static uint8_t send_raw_data_trigger_locked(void)
+{
     /* no per-frame log here (hot path) */
+
+    /* Consume the coalesced s2m-trigger flag up front. Clearing it BEFORE the
+     * transfer is submitted means any s2m edge that arrives during/after this
+     * transfer re-arms exactly one fresh post, while edges that piled up while
+     * this trigger sat queued are serviced by this single run (see
+     * s2m_trigger_pending). */
+    atomic_set(&s2m_trigger_pending, 0);
+
+    /* A TRIGGER queued before app_spi_master_deinit() must not touch spi_spec:
+     * the driver would reconfigure and silently bring the bus back. Same cleanup
+     * as the transceive-error path below. */
+    if (atomic_get(&s_bus_off))
+    {
+        atomic_set(&master_idle, 1);
+        app_spi_enable_dlps(APP_SPI_XFER_BIT);
+        m2s_gpio_set_level(SPI_GPIO_STATE_INACTIVE);
+        if (s_prefill_len)
+        {
+            s_prefill_len = 0;
+            k_sem_give(&s_tx_buf_free);
+        }
+        return SPI_SEND_ERR_UNSUPPORTED;
+    }
 
     /* 1. Decide the frame FIRST so we know the direction.
      *   - prefill (blast) or a queued ring frame  -> frame_len > 0 : the master
@@ -484,7 +548,7 @@ uint8_t app_spi_master_send_raw_data_trigger(void)
         /* RX-only-ish (slave-initiated downlink): no TX payload. Only clobber the
          * magic byte so this dummy frame can't be mistaken for a valid [AT] frame
          * by the slave - the rest of tx_dma_buf is don't-care (the slave bounds
-         * its read by the length field, padding never enters the CRC), hence no
+         * its read by the length field, padding never enters the cksum), hence no
          * full-buffer zero-pad. Matches the reference's MasterTxBuf. */
         tx_dma_buf[0] = SPI_CMD_SYNC_INVALID;
         APP_PRINT_TRACE0("Trigger with empty TX ring (downlink RX)");
@@ -557,10 +621,12 @@ uint8_t app_spi_master_send_raw_data_trigger(void)
     /* rx_set_ptr is always non-NULL now (uplink points it at a discard sink,
      * downlink at a real RX slot), so the driver always runs full-duplex with a
      * caller-supplied RX buffer and never k_malloc()s a bounce buffer. */
+    atomic_set(&s_xfer_busy, 1);
     int ret = spi_transceive_cb(spi_spec.bus, &spi_spec.config, &tx_set, rx_set_ptr,
                                 spi_done_cb, &s_ctx);
     if (ret)
     {
+        atomic_set(&s_xfer_busy, 0);
         APP_PRINT_ERROR1("app_spi_master_send_raw_data_trigger: ret %d", ret);
         atomic_set(&master_idle, 1);
         /* transceive failed: no completion callback will fire, so release the
@@ -626,7 +692,20 @@ static void s2m_gpio_isr(const struct device *port, struct gpio_callback *cb, ui
 #if SPI_TP_PROFILE
             s_pf_s2m = k_cycle_get_32();
 #endif
-            app_spi_msg_send(IO_SPI_MASTER_TRIGGER, NULL);
+            /* Coalesce bursts: enqueue at most one outstanding trigger. If a post
+             * is already pending (handler has not consumed it yet), fold this edge
+             * into it. The handler clears s2m_trigger_pending on entry, so a later
+             * edge re-arms one fresh post. */
+            if (atomic_cas(&s2m_trigger_pending, 0, 1))
+            {
+                if (!app_spi_msg_send(IO_SPI_MASTER_TRIGGER, NULL))
+                {
+                    /* Queue genuinely full (e.g. a DATA_IN backlog), not our own
+                     * flood: release the pending mark so the next edge can retry -
+                     * otherwise the flag would stay stuck at 1 and stall downlink. */
+                    atomic_set(&s2m_trigger_pending, 0);
+                }
+            }
         }
     }
 }
@@ -669,6 +748,13 @@ uint8_t app_spi_master_send_raw_data(uint8_t *p_data, uint16_t len)
     if (p_data == NULL || len == 0 || len > SPI_XMIT_SIZE)
     {
         return SPI_SEND_ERR_LEN;
+    }
+
+    /* Bus off (WiFi powered down): a hard error, not BUSY - the bulk uploader
+     * retries BUSY forever. */
+    if (atomic_get(&s_bus_off))
+    {
+        return SPI_SEND_ERR_UNSUPPORTED;
     }
 
     if (!tx_ring_put_record(p_data, len))
@@ -721,6 +807,12 @@ uint8_t app_spi_master_send_prefilled(uint16_t len)
         return SPI_SEND_ERR_LEN;
     }
 
+    if (atomic_get(&s_bus_off))
+    {
+        k_sem_give(&s_tx_buf_free);
+        return SPI_SEND_ERR_UNSUPPORTED;
+    }
+
     s_prefill_len = len;
 
     if (atomic_cas(&master_idle, 1, 0))
@@ -734,9 +826,7 @@ uint8_t app_spi_master_send_prefilled(uint16_t len)
     return SPI_SEND_SUC;
 }
 
-/* Abort helper: return the buffer token without sending (producer hit EOF/error
- * after already taking the buffer). Safe no-op on flow control - just balances a
- * prior tx_wait_free(). */
+
 void app_spi_master_tx_release(void)
 {
     k_sem_give(&s_tx_buf_free);
@@ -770,5 +860,64 @@ void app_spi_master_init(void)
     /* Prefilled-TX flow control: buffer starts free (count 1, max 1). */
     k_sem_init(&s_tx_buf_free, 1, 1);
     s_prefill_len = 0;
+    /* bus usable again; the first transfer on spi_spec leaves bus-off */
+    atomic_set(&s_bus_off, 0);
     APP_PRINT_INFO0("app_spi_master_init: OK");
+}
+
+
+void app_spi_master_deinit(void)
+{
+    gpio_pin_interrupt_configure_dt(&s2m_gpio, GPIO_INT_DISABLE);
+
+    /* Block queued TRIGGERs, the spi_done_cb re-kick and late producers, and
+     * drop frames still in the ring (only the frame on the wire is waited
+     * out below). s_bus_lock fences the trigger handler; the irq lock
+     * fences trigger_next_tx(), whose check-then-take is irq-locked too, so a
+     * producer either took XFER / raised m2s before this point (released below)
+     * or sees the flag and takes nothing. */
+    k_mutex_lock(&s_bus_lock, K_FOREVER);
+    unsigned int key = irq_lock();
+    atomic_set(&s_bus_off, 1);
+    irq_unlock(key);
+    ring_buf_reset(&tx_ring);
+    k_mutex_unlock(&s_bus_lock);
+    m2s_gpio_set_level(SPI_GPIO_STATE_INACTIVE);
+
+    /* The sync bus-off call takes the driver's context lock with K_FOREVER, so
+     * if the in-flight frame's completion was lost it would never return. No new
+     * transfer can be submitted past the fence above, so wait out the current one
+     * with a bound and skip the bus-off call if it never completes. */
+    int spi_ret = -ETIMEDOUT;
+    for (int t = 0; t < SPI_DEINIT_XFER_WAIT_MS && atomic_get(&s_xfer_busy); t++)
+    {
+        k_msleep(1);
+    }
+    if (!atomic_get(&s_xfer_busy))
+    {
+        spi_spec_off.config.frequency = 0;
+        spi_ret = spi_transceive_dt(&spi_spec_off, NULL, NULL);
+    }
+
+    /* A handshake may have been left pending (m2s raised by trigger_next_tx,
+     * s2m now masked), or the wait above timed out: release the XFER hold through
+     * the refcount, and the prefill buffer if one was waiting. A blast session's
+     * BLAST hold is its owner's to drop. */
+    atomic_set(&master_idle, 1);
+    app_spi_enable_dlps(APP_SPI_XFER_BIT);
+    if (s_prefill_len)
+    {
+        s_prefill_len = 0;
+        k_sem_give(&s_tx_buf_free);
+    }
+    /* s_bus_off stays set even on failure: the 8711 is being powered down, so
+     * traffic must stay fenced; only the clock/pins may have been left on. */
+    if (spi_ret)
+    {
+        APP_PRINT_ERROR1("app_spi_master_deinit: spi off failed %d, SPI1 clock left on", spi_ret);
+    }
+    else
+    {
+        APP_PRINT_INFO0("app_spi_master_deinit: spi off");
+    }
 }

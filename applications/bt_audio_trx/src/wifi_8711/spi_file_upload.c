@@ -20,9 +20,6 @@
  *   - Same EVT flag values (START=0x00, CONTINUE=0x01, END=0x02, ERROR=0xFE)
  *   - Same file-format-from-extension heuristic
  */
-
-#if defined(CONFIG_WIFI_8711_CMD)
-
 #include <zephyr/fs/fs.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/linker/devicetree_regions.h>
@@ -32,7 +29,9 @@
 #include "trace.h"
 #include "os_mem.h"
 #include "spi_file_upload.h"
+#include "app_ai_record_wifi.h"
 #include "app_spi_atcmd.h"
+#include "spi_atcmd_bulk.h"     /* app_spi_atcmd_set_bulk_mode() */
 #include "app_spi_api.h"
 #include "wdg.h"
 #include "app_dlps.h"
@@ -41,6 +40,7 @@
 #include "os_sched.h"
 #include "os_task.h"
 #include "os_sync.h"
+#include "section.h"
 
 /* Static staging frame for the bulk data push. Building each SPI frame here and
  * pushing it directly (app_spi_master_send_raw_data) avoids the per-frame
@@ -50,7 +50,7 @@
  * blast frame) so it costs no SRAM; the region is noinit and never zeroed at
  * boot, but bulk_push fully rewrites the frame every iteration.
  * Layout: [AT(2)][len(2)][ TCP frame: AA/Seq/inner_len/evt_id + 11B chunk hdr +
- *          data ][CRC(4)]  -> data starts at offset 4+6+11 = 21. */
+ *          data ][Cksum(4)] -> data starts at offset 4+6+11 = 21. */
 #if DT_NODE_EXISTS(DT_NODELABEL(psram0_spi_buf))
 #define BULK_FRAME_PSRAM __attribute__((__section__(LINKER_DT_NODE_REGION_NAME(DT_NODELABEL(psram0_spi_buf)))))
 #else
@@ -167,9 +167,9 @@ static void bulk_sd_sem_drain(void)
 #endif /* BULK_SD_PIPELINE */
 
 /* Byte offsets inside s_bulk_spi_frame (mirrors app_spi_atcmd.c framing;
- * SPI_FRAME_CRC_LEN there is not exported, so the 4-byte CRC field is local). */
+ * SPI_FRAME_CKSUM_LEN there is not exported, so the field is local). */
 #define BULK_SPI_HDR_LEN    4     /* ['A']['T'][len:2]                       */
-#define BULK_SPI_CRC_LEN    4     /* trailing CRC32 (zeros when CRC disabled) */
+#define BULK_SPI_CKSUM_LEN    4     /* trailing Checksum32 (zeros: disabled)  */
 #define BULK_TCP_HDR_LEN    6     /* [0xAA][Seq][inner_len:2][evt_id:2]      */
 #define BULK_CHUNK_HDR_LEN  11    /* [flag][seq:2][crc:2][off:4][data_len:2] */
 #define BULK_DATA_OFFSET    (BULK_SPI_HDR_LEN + BULK_TCP_HDR_LEN + BULK_CHUNK_HDR_LEN) /* 21 */
@@ -178,8 +178,12 @@ static void bulk_sd_sem_drain(void)
  *                              Tunables
  *============================================================================*/
 
-/** @brief TX staging buffer size (matches SPI_XMIT_SIZE from app_spi_api.h). */
-#define SPI_UPLOAD_TX_BUF_SIZE      SPI_XMIT_SIZE
+/** @brief EVT staging buffer size. Only small control EVTs are built here (the
+ *         largest is a scan entry: 6B header + 17B entry + name); file data goes
+ *         through s_bulk_spi_frame. The 16K SPI frame on the wire is guaranteed by
+ *         the SPI layer (tx_dma_buf is clocked as a full SPI_XMIT_SIZE transfer),
+ *         so this buffer need not match SPI_XMIT_SIZE. */
+#define SPI_UPLOAD_TX_BUF_SIZE      512
 
 /** @brief SKTSENDRAW retry limit. */
 #define SPI_SENDRAW_RETRY_MAX       3
@@ -208,14 +212,6 @@ typedef enum
     STATE_UPLOADING,
     STATE_SCANNING,
 } fsm_state_t;
-
-typedef enum
-{
-    UPLOAD_PHASE_IDLE = 0,
-    UPLOAD_PHASE_START_WAIT_OK,
-    UPLOAD_PHASE_BULK_QUEUE_PENDING,
-    UPLOAD_PHASE_BULK_WAIT_OK,
-} upload_phase_t;
 
 static T_SPI_UPLOAD_CFG s_cfg;
 static uint8_t          *s_tx_buf;
@@ -251,19 +247,8 @@ static struct
     bool              cancel_pending;
     bool              start_evt_sent;
     uint8_t           sendraw_retries;
-    upload_phase_t    phase;              /* identifies which SENDRAW owns the next OK */
+    bool              bulk_active;        /* true between START-EVT OK and bulk OK */
 } s_upload;
-
-/* The APK starts the next batch item as soon as it consumes the current
- * file's END frame. At that instant the 8711 may still owe the terminal OK
- * for the enclosing bulk SKTSENDRAW. Hold one next-file request instead of
- * rejecting it as busy; it is started only after that OK releases the current
- * upload session. */
-static struct
-{
-    uint8_t *body;
-    uint16_t body_len;
-} s_pending_upload;
 
 /* Scan context ----------------------------------------------------------- */
 static struct
@@ -279,8 +264,8 @@ static struct
     bool              start_evt_sent;
 } s_scan;
 
-/* TX staging buffer (shared, aligned for DMA compatibility). */
-static uint8_t s_tx_buf_static[SPI_UPLOAD_TX_BUF_SIZE] __attribute__((aligned(32)));
+/* EVT staging buffer, in SRAM. */
+static uint8_t s_tx_buf_static[SPI_UPLOAD_TX_BUF_SIZE] __aligned(32);
 
 /* TX sequence number (increments per EVT frame). */
 static uint8_t s_tx_seq;
@@ -289,7 +274,6 @@ static uint8_t s_tx_seq;
  *                              Forward declarations
  *============================================================================*/
 
-static void handle_upload_file(const uint8_t *body, uint16_t body_len);
 static void upload_tick(void);
 static void scan_tick(void);
 static void post_tick(void);
@@ -575,14 +559,34 @@ static uint16_t build_scan_error_evt(uint8_t *buf, uint8_t err_code)
  *                              SKTSENDRAW TX
  *============================================================================*/
 
+static void spi_file_upload_on_sendraw_ok(void);
+static void spi_file_upload_on_sendraw_error(void);
+
+/** @brief SKTSENDRAW completion, bound to every SKTSENDRAW this module queues, so
+ *         the AT engine needs no knowledge of the upload module.
+ *
+ * @param p_result  OK advances to the next chunk; ERROR/TIMEOUT retries or aborts.
+ * @param p_ctx     unused.
+ */
+static void upload_sendraw_done(const T_AT_CMD_RESULT *p_result, void *p_ctx)
+{
+    (void)p_ctx;
+    if (p_result->state == AT_CMD_RSP_STATE_OK)
+    {
+        spi_file_upload_on_sendraw_ok();
+    }
+    else
+    {
+        spi_file_upload_on_sendraw_error();
+    }
+}
+
 /**
  * @brief  Send an EVT frame via AT+SKTSENDRAW two-phase transparent send.
  *
- *         Builds [0xAA][Seq][Len][Evt_ID][Params] in s_tx_buf, then:
- *           1. app_spi_atcmd_sendraw("AT+SKTSENDRAW=1,<len>", s_tx_buf, len)
- *           2. AT engine handles ">>>" prompt internally
- *           3. AT engine pushes raw data frame
- *           4. AT engine waits for "OK" (spi_file_upload_on_sendraw_ok())
+ *         Builds [0xAA][Seq][Len][Evt_ID][Params] in s_tx_buf and queues it as
+ *         one ATCMD_SENDRAW; the engine owns the ">>>" prompt and the push, and
+ *         reports the outcome through upload_sendraw_done().
  *
  * @param  evt_id    16-bit event ID (LE on wire).
  * @param  body      Payload bytes (may be NULL if body_len == 0).
@@ -618,13 +622,14 @@ static bool send_spi_response(uint16_t evt_id, const uint8_t *body, uint16_t bod
         memcpy(s_tx_buf + 6, body, body_len);
     }
 
+    /* "AT+SKTSENDRAW=" prefix comes from the ATCMD_SENDRAW table row. */
     char cmd_line[64];
-    snprintf(cmd_line, sizeof(cmd_line), "AT+SKTSENDRAW=1,%u\r\n",
-             (unsigned)frame_len);
+    snprintf(cmd_line, sizeof(cmd_line), "1,%u", (unsigned)frame_len);
 
     WDG_Kick();
 
-    if (!app_spi_atcmd_sendraw(cmd_line, s_tx_buf, frame_len))
+    if (!app_spi_atcmd_queue_fill(ATCMD_SENDRAW, cmd_line, s_tx_buf,
+                                  frame_len, upload_sendraw_done, NULL))
     {
         s_upload.sendraw_retries++;
         if (s_upload.sendraw_retries >= SPI_SENDRAW_RETRY_MAX)
@@ -731,26 +736,6 @@ static void handle_upload_file(const uint8_t *body, uint16_t body_len)
     }
     if (s_state != STATE_IDLE)
     {
-        /* The APK sends the next 0x694 immediately after receiving the previous
-         * file's END data frame. The 8711 can still be draining that bulk send,
-         * so retain one next-file request instead of returning an ERROR frame.
-         * Once the previous bulk OK arrives, the queued request starts normally
-         * with its own START (Flag=0x00), before any CONTINUE/END data. */
-        if (s_state == STATE_UPLOADING &&
-            s_upload.phase == UPLOAD_PHASE_BULK_WAIT_OK &&
-            s_pending_upload.body == NULL)
-        {
-            s_pending_upload.body = os_mem_alloc(RAM_TYPE_DATA_ON, body_len);
-            if (s_pending_upload.body != NULL)
-            {
-                memcpy(s_pending_upload.body, body, body_len);
-                s_pending_upload.body_len = body_len;
-                APP_PRINT_INFO1("handle_upload_file: queued next request, len=%u", body_len);
-                return;
-            }
-            APP_PRINT_ERROR0("handle_upload_file: alloc pending request fail");
-        }
-
         APP_PRINT_ERROR1("handle_upload_file: busy state=%d", (int)s_state);
         send_upload_error(SPI_UPLOAD_ERR_TRANSPORT);
         return;
@@ -808,7 +793,7 @@ static void handle_upload_file(const uint8_t *body, uint16_t body_len)
     s_upload.start_evt_sent = false;
     s_upload.file_open      = false;
     s_upload.sendraw_retries = 0;
-    s_upload.phase          = UPLOAD_PHASE_IDLE;
+    s_upload.bulk_active    = false;
 
     APP_PRINT_INFO3("handle_upload_file: path=%s size=%u start_off=%u",
                     TRACE_STRING(s_upload.path), s_upload.total_len, s_upload.start_offset);
@@ -994,16 +979,7 @@ bool spi_file_upload_on_tcp_rx(const uint8_t *frame, uint16_t frame_len)
         handle_scan_files(body, blen);
         break;
     case SPI_UPLOAD_CMD_WIFI_POWER_OFF:
-        /* WiFi power-off arrived over the TCP data channel. Route to the shared
-         * BLE-path power-off (powers the 8711 down + resets state + restores the
-         * BLE interval + sends EVT_WIFI_POWER_OFF over BLE). The ack is NOT sent
-         * over TCP because the power-off tears this socket down. Defined in
-         * ai_record/app_ai_record_file_trans.c. */
-        {
-            extern void app_ai_record_wifi_power_off_from_tcp(const uint8_t *body,
-                                                              uint16_t blen);
-            app_ai_record_wifi_power_off_from_tcp(body, blen);
-        }
+        app_ai_record_wifi_power_off_from_tcp(body, blen);
         break;
     default:
         APP_PRINT_WARN1("spi_file_upload_on_tcp_rx: unknown cmd 0x%04x", cmd_id);
@@ -1016,55 +992,74 @@ bool spi_file_upload_on_tcp_rx(const uint8_t *frame, uint16_t frame_len)
  *                              SKTSENDRAW result callbacks
  *============================================================================*/
 
-void spi_file_upload_on_sendraw_ok(void)
+static void spi_file_upload_on_sendraw_ok(void)
 {
-    APP_PRINT_INFO1("spi_file_upload_on_sendraw_ok: phase=%d", (int)s_upload.phase);
+    APP_PRINT_TRACE0("spi_file_upload_on_sendraw_ok");
 
     if (s_state != STATE_UPLOADING)
     {
         return;
     }
 
-    if (s_upload.phase == UPLOAD_PHASE_START_WAIT_OK)
+    if (!s_upload.bulk_active)
     {
-        /* The current file's START EVT (Flag=0x00) has reached the Wi-Fi module.
-         * Only now may CONTINUE/END data be queued. Keeping this as an explicit
-         * phase prevents a delayed OK from the previous file being mistaken for
-         * confirmation of this file's START EVT. */
-        s_upload.phase = UPLOAD_PHASE_BULK_QUEUE_PENDING;
-        post_tick();
+        /* START EVT was confirmed by the Wi-Fi module.
+         * Open the file and begin the bulk data SKTSENDRAW. */
+        s_upload.bulk_active = true;
+
+        /* -- calculate the combined TCP-frame size of every chunk -- */
+        uint32_t total_tcp = 0;
+        uint32_t rem       = s_upload.total_len;
+        while (rem > 0)
+        {
+            uint16_t chunk = (rem > s_upload.chunk_size)
+                             ? s_upload.chunk_size : (uint16_t)rem;
+            total_tcp += (uint32_t)(17 + chunk);   /* 6-byte header + 11-byte body + data */
+            rem -= chunk;
+        }
+
+        /* queue a single AT+SKTSENDRAW that covers the whole file
+         * ("AT+SKTSENDRAW=" prefix comes from the ATCMD_SENDRAW table row) */
+        app_spi_atcmd_set_bulk_mode(true, total_tcp);
+        char cmd_line[40];
+        snprintf(cmd_line, sizeof(cmd_line), "1,%u", (unsigned)total_tcp);
+        /* No payload on the node: the bulk push generates the bytes on ">>>". */
+        app_spi_atcmd_queue_fill(ATCMD_SENDRAW, cmd_line, NULL, 0,
+                                 upload_sendraw_done, NULL);
+        app_spi_atcmd_trigger_send_flow();
     }
-    else if (s_upload.phase == UPLOAD_PHASE_BULK_WAIT_OK)
+    else
     {
-        /* The last data frame already carried Flag=END. Keep the session busy
-         * until the bulk SENDRAW OK arrives, then release it. */
-        s_upload.phase = UPLOAD_PHASE_IDLE;
+        /* Upload COMPLETE: the last data frame already carried Flag=END inside
+         * the declared SENDRAW length, as on the SDIO/BLE paths. No second empty
+         * END EVT - the host closes on END and the slave answered "ERROR:1". */
+        s_upload.bulk_active = false;
+
+        if (s_upload.cur_offset < s_upload.total_len)
+        {
+            /* The push stopped short (abort / SD read error), so the last frame
+             * carried Flag=CONTINUE and the host is still waiting: say so. */
+            APP_PRINT_ERROR2("spi_file_upload: push short %u/%u",
+                             s_upload.cur_offset, s_upload.total_len);
+            send_upload_error(SPI_UPLOAD_ERR_READ);
+        }
+        else
+        {
+            APP_PRINT_INFO1("spi_file_upload: upload done, %u bytes",
+                            s_upload.cur_offset);
+        }
+
+        /* file already closed by bulk_push */
         app_dlps_enable(APP_DLPS_ENTER_CHECK_INIT);
         if (clk_mgr_upload_handle)
         {
             clk_mgr_set_normal_performance(clk_mgr_upload_handle);
         }
         s_state = STATE_IDLE;
-
-        if (s_pending_upload.body != NULL)
-        {
-            uint8_t *pending_body = s_pending_upload.body;
-            uint16_t pending_len = s_pending_upload.body_len;
-            s_pending_upload.body = NULL;
-            s_pending_upload.body_len = 0;
-            APP_PRINT_INFO1("spi_file_upload: start queued request, len=%u", pending_len);
-            handle_upload_file(pending_body, pending_len);
-            os_mem_free(pending_body);
-        }
-    }
-    else
-    {
-        APP_PRINT_WARN1("spi_file_upload_on_sendraw_ok: unexpected phase=%d",
-                        (int)s_upload.phase);
     }
 }
 
-void spi_file_upload_on_sendraw_error(void)
+static void spi_file_upload_on_sendraw_error(void)
 {
     APP_PRINT_WARN0("spi_file_upload_on_sendraw_error");
 
@@ -1085,7 +1080,6 @@ void spi_file_upload_on_sendraw_error(void)
             {
                 clk_mgr_set_normal_performance(clk_mgr_upload_handle);
             }
-            s_upload.phase = UPLOAD_PHASE_IDLE;
             s_state = STATE_IDLE;
             return;
         }
@@ -1176,7 +1170,7 @@ void spi_file_upload_bulk_push(uint32_t total_bytes)
 
     /* payload cap per frame: keep the whole SPI frame within SPI_XMIT_SIZE */
     const uint16_t payload_cap =
-        (uint16_t)(SPI_XMIT_SIZE - BULK_DATA_OFFSET - BULK_SPI_CRC_LEN);
+        (uint16_t)(SPI_XMIT_SIZE - BULK_DATA_OFFSET - BULK_SPI_CKSUM_LEN);
     const uint16_t chunk = (s_upload.chunk_size > payload_cap) ? payload_cap
                            : s_upload.chunk_size;
 
@@ -1215,6 +1209,16 @@ void spi_file_upload_bulk_push(uint32_t total_bytes)
     while (s_upload.cur_offset < s_upload.total_len)
     {
         WDG_Kick();   /* long loop on the TX task: keep the watchdog fed */
+
+        /* This SENDRAW closed early, so the slave left tt mode: any further frame
+         * would be read as an AT command line. Checked per frame so the one on
+         * the wire still completes. */
+        if (spi_atcmd_bulk_push_aborted())
+        {
+            APP_PRINT_WARN2("bulk_push: aborted at offset %u/%u",
+                            s_upload.cur_offset, s_upload.total_len);
+            break;
+        }
 
         /* Refill the active staging buffer when drained. */
         if (stage_pos >= stage_len)
@@ -1286,12 +1290,12 @@ void spi_file_upload_bulk_push(uint32_t total_bytes)
         put_u16_le(tcp + 2, inner_len);
         put_u16_le(tcp + 4, SPI_UPLOAD_EVT_UPLOAD_FILE);
 
-        /* SPI frame header [AT][tcp_len] at [0..3] + CRC(4, zeros) after the TCP frame */
-        uint16_t spi_len = (uint16_t)(BULK_SPI_HDR_LEN + tcp_len + BULK_SPI_CRC_LEN);
+        /* SPI frame header [AT][tcp_len] at [0..3] + Cksum(4, zeros) after the TCP frame */
+        uint16_t spi_len = (uint16_t)(BULK_SPI_HDR_LEN + tcp_len + BULK_SPI_CKSUM_LEN);
         s_bulk_spi_frame[0] = 'A';       /* SPI_PROTO_MAGIC_0 */
         s_bulk_spi_frame[1] = 'T';       /* SPI_PROTO_MAGIC_1 */
         put_u16_le(s_bulk_spi_frame + 2, tcp_len);
-        memset(s_bulk_spi_frame + BULK_SPI_HDR_LEN + tcp_len, 0, BULK_SPI_CRC_LEN);
+        memset(s_bulk_spi_frame + BULK_SPI_HDR_LEN + tcp_len, 0, BULK_SPI_CKSUM_LEN);
 
         uint8_t ret;
         while ((ret = app_spi_master_send_raw_data(s_bulk_spi_frame, spi_len)) == SPI_SEND_ERR_BUSY)
@@ -1434,10 +1438,6 @@ static void upload_tick(void)
             return;
         }
 
-        /* The next SENDRAW OK belongs to this file's START frame. Data must not
-         * be queued until that acknowledgement arrives. */
-        s_upload.phase = UPLOAD_PHASE_START_WAIT_OK;
-
         fs_file_t_init(&s_upload.file);
         int rc = fs_open(&s_upload.file, s_upload.path, FS_O_READ);
         if (rc < 0)
@@ -1450,7 +1450,6 @@ static void upload_tick(void)
             {
                 clk_mgr_set_normal_performance(clk_mgr_upload_handle);
             }
-            s_upload.phase = UPLOAD_PHASE_IDLE;
             s_state = STATE_IDLE;
             return;
         }
@@ -1468,7 +1467,6 @@ static void upload_tick(void)
                 {
                     clk_mgr_set_normal_performance(clk_mgr_upload_handle);
                 }
-                s_upload.phase = UPLOAD_PHASE_IDLE;
                 s_state = STATE_IDLE;
                 return;
             }
@@ -1479,68 +1477,23 @@ static void upload_tick(void)
 
         if (deliver == 0)
         {
-            /* The START SENDRAW must finish before its END is sent. */
-            return;
-        }
-        return;
-    }
-
-    if (s_upload.phase == UPLOAD_PHASE_BULK_QUEUE_PENDING)
-    {
-        uint32_t total_tcp = 0;
-        uint32_t rem       = s_upload.total_len - s_upload.start_offset;
-
-        if (rem == 0)
-        {
             uint16_t m = build_upload_chunk_evt(s_tx_buf, SPI_UPLOAD_FLAG_END,
                                                 s_upload.seq, 0,
                                                 s_upload.cur_offset, 0);
-            if (!send_spi_response(SPI_UPLOAD_EVT_UPLOAD_FILE, s_tx_buf, m))
-            {
-                post_tick();
-                return;
-            }
-
+            (void)send_spi_response(SPI_UPLOAD_EVT_UPLOAD_FILE, s_tx_buf, m);
             close_upload();
             app_dlps_enable(APP_DLPS_ENTER_CHECK_INIT);
             if (clk_mgr_upload_handle)
             {
                 clk_mgr_set_normal_performance(clk_mgr_upload_handle);
             }
-            s_upload.phase = UPLOAD_PHASE_IDLE;
             s_state = STATE_IDLE;
             return;
         }
-
-        while (rem > 0)
-        {
-            uint16_t chunk = (rem > s_upload.chunk_size)
-                             ? s_upload.chunk_size : (uint16_t)rem;
-            total_tcp += (uint32_t)(17 + chunk);   /* 6-byte header + 11-byte body + data */
-            rem -= chunk;
-        }
-
-        /* START has completed. Queue the data stream only after the AT engine
-         * has retired that START command, so its raw pointer cannot be replaced
-         * before the START frame is actually sent. */
-        app_spi_atcmd_set_bulk_mode(true, total_tcp);
-        char cmd_line[40];
-        snprintf(cmd_line, sizeof(cmd_line), "AT+SKTSENDRAW=1,%u\r\n",
-                 (unsigned)total_tcp);
-        if (!app_spi_atcmd_queue_fill(ATCMD_SENDRAW, cmd_line))
-        {
-            APP_PRINT_ERROR0("spi_file_upload: queue bulk SENDRAW fail");
-            app_spi_atcmd_set_bulk_mode(false, 0);
-            post_tick();
-            return;
-        }
-
-        s_upload.phase = UPLOAD_PHASE_BULK_WAIT_OK;
-        app_spi_atcmd_trigger_send_flow();
         return;
     }
 
-    /* START or bulk SENDRAW is in flight; its callback advances the phase. */
+    /* START EVT was sent -- on_sendraw_ok() will begin the bulk push */
 }
 
 static void scan_tick(void)
@@ -1663,7 +1616,6 @@ int spi_file_upload_init(const T_SPI_UPLOAD_CFG *cfg)
     }
 
     memset(&s_upload, 0, sizeof(s_upload));
-    memset(&s_pending_upload, 0, sizeof(s_pending_upload));
     memset(&s_scan, 0, sizeof(s_scan));
     s_tx_seq = 0;
     s_state  = STATE_IDLE;
@@ -1689,13 +1641,6 @@ void spi_file_upload_deinit(void)
     close_upload();
     close_scan();
     app_stop_timer(&s_timer_tick_handle);
-    if (s_pending_upload.body != NULL)
-    {
-        os_mem_free(s_pending_upload.body);
-        s_pending_upload.body = NULL;
-        s_pending_upload.body_len = 0;
-    }
-    s_upload.phase = UPLOAD_PHASE_IDLE;
     s_state  = STATE_IDLE;
     s_inited = false;
     APP_PRINT_INFO0("spi_file_upload_deinit");
@@ -1718,5 +1663,3 @@ void spi_file_upload_restore_clk(void)
         clk_mgr_set_normal_performance(clk_mgr_upload_handle);
     }
 }
-
-#endif /* CONFIG_WIFI_8711_CMD */

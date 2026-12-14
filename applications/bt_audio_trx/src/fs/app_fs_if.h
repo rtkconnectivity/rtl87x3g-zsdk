@@ -38,35 +38,30 @@
 #define APP_DISK_CHECK_WIFI_TEST     0x0020
 #define APP_DISK_CHECK_RECORD        0x0040
 
-#if DT_NODE_HAS_STATUS(DT_NODELABEL(flash_disk0), okay)
-#define FATFS_DISK_NAME                     DT_PROP(DT_NODELABEL(flash_disk0), disk_name)
-#elif DT_NODE_HAS_STATUS(DT_NODELABEL(sdcard_disk0), okay)
-//#define FATFS_DISK_NAME                     CONFIG_SDMMC_VOLUME_NAME      // SD Card
-#define FATFS_DISK_NAME                     CONFIG_MMC_VOLUME_NAME      // eMMC
-#elif DT_NODE_HAS_STATUS(DT_NODELABEL(spi_nand_disk0), okay)
-#define FATFS_DISK_NAME                     DT_PROP(DT_NODELABEL(spi_nand_disk0), disk_name)
-#else
-#define FATFS_DISK_NAME                     "INVALID"
-#endif
+/*
+ * Compile-time disk name definitions -- each maps to a Kconfig volume name.
+ * At runtime, detect_and_select_disk() probes the enabled disk drivers and uses
+ * the one whose type matches the card detected by sd_init().
+ */
+#define FATFS_DISK_NAME_SD      CONFIG_SDMMC_VOLUME_NAME    /* "SD"  -- sdmmc_subsys.c */
+#define FATFS_DISK_NAME_EMMC    CONFIG_MMC_VOLUME_NAME      /* "EMMC" -- mmc_subsys.c */
 
 #if DT_NODE_HAS_STATUS(DT_NODELABEL(flash_disk1), okay)
-
-#define ROMFS_DISK_NAME                     DT_PROP(DT_NODELABEL(spi_nand_disk1), disk_name)
+#define ROMFS_DISK_NAME         DT_PROP(DT_NODELABEL(spi_nand_disk1), disk_name)
 #else
-#define ROMFS_DISK_NAME                     "INVALID"
+#define ROMFS_DISK_NAME         "INVALID"
 #endif
 
+#define AUDIO_FOLDER            "/audio/"
+#define ROMFS_ROOT_PATH         "/"ROMFS_DISK_NAME":"
+#define RES_ROOT_FOLDER         ROMFS_ROOT_PATH
+#define RES_FOLDER              "/res/"
+#define RES_FILE_PATH           RES_ROOT_FOLDER RES_FOLDER
 
-
-#define FATFS_ROOT_PATH                     "/"FATFS_DISK_NAME":"
-#define AUDIO_ROOT_FOLDER                   FATFS_ROOT_PATH
-#define AUDIO_FOLDER                        "/audio/"
-#define AUDIO_FILE_PATH                     AUDIO_ROOT_FOLDER AUDIO_FOLDER
-
-#define ROMFS_ROOT_PATH                     "/"ROMFS_DISK_NAME":"
-#define RES_ROOT_FOLDER                     ROMFS_ROOT_PATH
-#define RES_FOLDER                          "/res/"
-#define RES_FILE_PATH                       RES_ROOT_FOLDER RES_FOLDER
+/* Runtime-detected active FATFS volume name (e.g. "SD" or "EMMC") */
+extern const char *g_fatfs_disk_name;
+/* Runtime-detected AUDIO_FILE_PATH (e.g. "/SD:/audio/" or "/EMMC:/audio/") */
+extern const char *g_audio_file_path;
 
 typedef bool (*FileFoundCallback)(const char *filename, uint32_t filesize, void *context);
 

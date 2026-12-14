@@ -901,8 +901,11 @@
 /** 1: Enable system monitor component */
 #define LV_USE_SYSMON   1
 #if LV_USE_SYSMON
-/** Get the idle percentage. E.g. uint32_t my_get_idle(void); */
-#define LV_SYSMON_GET_IDLE lv_os_get_idle_percent
+/** Get the idle percentage. E.g. uint32_t my_get_idle(void);
+ * Real system idle = Zephyr idle-thread cycle differential (see
+ * lv_port_sysmon.c). Falls back to the default LVGL wall-clock idle when
+ * CONFIG_THREAD_RUNTIME_STATS is unavailable. */
+#define LV_SYSMON_GET_IDLE rtk_lvgl_get_idle_percent
 /** 1: Enable usage of lv_os_get_proc_idle_percent.*/
 #define LV_SYSMON_PROC_IDLE_AVAILABLE 0
 #if LV_SYSMON_PROC_IDLE_AVAILABLE

@@ -562,7 +562,7 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 #if DIS_CHAR_SYSTEM_ID_SUPPORT
     case GATT_SVC_DIS_SYSTEM_ID_INDEX:
         callback_data.msg_data.read_value_index = DIS_READ_SYSTEM_ID_INDEX;
-        pfn_dis_cb(service_id, (void *)&callback_data);
+        cause = pfn_dis_cb(service_id, (void *)&callback_data);
         *pp_value    = (uint8_t *)&dis_system_id;
         *length_ptr = sizeof(dis_system_id);
         break;
@@ -580,7 +580,7 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 #if DIS_CHAR_SERIAL_NUMBER_SUPPORT
     case GATT_SVC_DIS_SERIAL_NUM_INDEX:
         callback_data.msg_data.read_value_index = DIS_READ_SERIAL_NUM_INDEX;
-        pfn_dis_cb(service_id, (void *)&callback_data);
+        cause = pfn_dis_cb(service_id, (void *)&callback_data);
         *pp_value    = (uint8_t *)&dis_serial_number;
         *length_ptr = dis_serial_number_len;
         break;
@@ -589,7 +589,7 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 #if DIS_CHAR_FIRMWARE_REVISION_SUPPORT
     case GATT_SVC_DIS_FIRMWARE_REV_INDEX:
         callback_data.msg_data.read_value_index = DIS_READ_FIRMWARE_REV_INDEX;
-        pfn_dis_cb(service_id, (void *)&callback_data);
+        cause = pfn_dis_cb(service_id, (void *)&callback_data);
         *pp_value    = (uint8_t *)&dis_firmware_rev;
         *length_ptr = dis_firmware_rev_len;
         break;
@@ -598,7 +598,7 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 #if DIS_CHAR_HARDWARE_REVISION_SUPPORT
     case GATT_SVC_DIS_HARDWARE_REV_INDEX:
         callback_data.msg_data.read_value_index = DIS_READ_HARDWARE_REV_INDEX;
-        pfn_dis_cb(service_id, (void *)&callback_data);
+        cause = pfn_dis_cb(service_id, (void *)&callback_data);
         *pp_value    = (uint8_t *)&dis_hardware_rev;
         *length_ptr = dis_hardware_rev_len;
         break;
@@ -607,7 +607,7 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 #if DIS_CHAR_SOFTWARE_REVISION_SUPPORT
     case GATT_SVC_DIS_SOFTWARE_REV_INDEX:
         callback_data.msg_data.read_value_index = DIS_READ_SOFTWARE_REV_INDEX;
-        pfn_dis_cb(service_id, (void *)&callback_data);
+        cause = pfn_dis_cb(service_id, (void *)&callback_data);
         *pp_value    = (uint8_t *)&dis_software_rev;
         *length_ptr = dis_software_rev_len;
         break;
@@ -616,7 +616,7 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 #if DIS_CHAR_IEEE_CERTIF_DATA_LIST_SUPPORT
     case GATT_SVC_DIS_IEEE_CERT_STR_INDEX:
         callback_data.msg_data.read_value_index = DIS_READ_IEEE_CERT_STR_INDEX;
-        pfn_dis_cb(service_id, (void *)&callback_data);
+        cause = pfn_dis_cb(service_id, (void *)&callback_data);
         *pp_value    = (uint8_t *)&dis_ieee_data_list;
         *length_ptr = dis_ieee_data_list_len;
         break;
@@ -625,7 +625,7 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 #if DIS_CHAR_PNP_ID_SUPPORT
     case GATT_SVC_DIS_PNP_ID_INDEX:
         callback_data.msg_data.read_value_index = DIS_READ_PNP_ID_INDEX;
-        pfn_dis_cb(service_id, (void *)&callback_data);
+        cause = pfn_dis_cb(service_id, (void *)&callback_data);
         *pp_value    = (uint8_t *)&dis_pnp_id;
         *length_ptr = sizeof(dis_pnp_id);
         break;
@@ -634,7 +634,7 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 #if DIS_CHAR_MODEL_NUMBER_SUPPORT
     case GATT_SVC_DIS_MODEL_NUM_INDEX:
         callback_data.msg_data.read_value_index = DIS_READ_MODEL_NUM_INDEX;
-        pfn_dis_cb(service_id, (void *)&callback_data);
+        cause = pfn_dis_cb(service_id, (void *)&callback_data);
         *pp_value    = (uint8_t *)&dis_model_number;
         *length_ptr = dis_model_number_len;
         break;
@@ -642,9 +642,8 @@ T_APP_RESULT dis_attr_read_cb(uint16_t conn_handle, uint16_t cid, T_SERVER_ID se
 
     }
 
-    PROFILE_PRINT_INFO2("dis_attr_read_cb: attrib_index %d, *length_ptr %d",
-                        attrib_index,
-                        *length_ptr);
+    PROFILE_PRINT_INFO3("dis_attr_read_cb: attrib_index %d, *length_ptr %d, cause 0x%x",
+                        attrib_index, *length_ptr, cause);
     return (cause);
 }
 

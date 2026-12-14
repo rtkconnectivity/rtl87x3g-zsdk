@@ -6,16 +6,6 @@
 
 cmake_minimum_required(VERSION 3.20.0)
 
-#===========version generation===========
-include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/version_generate.cmake)
-generate_version()
-#===========version generation===========
-#===========post build===========
-# post build should be called before find_package
-include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/post_build.cmake)
-rtk_post_build()
-#===========post build===========
-
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(ble_dtm)
 
@@ -29,6 +19,7 @@ set(directories
 
 
 foreach(subdir ${directories})
+    get_filename_component(subdir "${subdir}" ABSOLUTE)
     if(EXISTS ${subdir})
         add_subdirectory(${subdir})
     else()
@@ -37,6 +28,7 @@ foreach(subdir ${directories})
 endforeach()
 
 foreach(src ${sources})
+    get_filename_component(src "${src}" ABSOLUTE)
     if(EXISTS ${src})
         target_sources(app PRIVATE ${src})
     else()
@@ -45,6 +37,7 @@ foreach(src ${sources})
 endforeach()
 
 foreach(header ${headers})
+    get_filename_component(header "${header}" ABSOLUTE)
     if(EXISTS ${header})
     target_include_directories(app PRIVATE ${header})
     else()
@@ -77,5 +70,3 @@ target_compile_definitions(app PRIVATE OS_MEM_TYPE_DATA=RAM_TYPE_DATA_ON)
 #marcos from app_flags.h
 target_compile_definitions(app PRIVATE CONFIG_SOC_SERIES_RTL8773G=1)
 target_compile_definitions(app PRIVATE F_BT_LE_5_0_SUPPORT=1)
-
-

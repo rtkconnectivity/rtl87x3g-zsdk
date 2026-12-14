@@ -876,6 +876,14 @@ typedef enum
 
 } T_CMD_ID;
 
+/** @brief CMD_AT_CMD_WLCONN byte 0: which canned Wi-Fi AT flow to run. Wire
+ *         protocol - must not change; each engine maps it to its own enum. */
+typedef enum
+{
+    HOST_WIFI_AT_CONNECT    = 0x00,
+    HOST_WIFI_AT_DISCONNECT = 0x01,
+} T_HOST_WIFI_AT_ACT;
+
 /** @brief  packet type for legacy transfer*/
 typedef enum t_pkt_type
 {

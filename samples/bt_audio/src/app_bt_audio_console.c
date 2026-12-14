@@ -4,17 +4,18 @@
  * SPDX-License-Identifier: LicenseRef-Realtek-5-Clause
  */
 
-#include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
-#include "trace.h"
-#include "os_mem.h"
-#include "cli.h"
+#include <zephyr/shell/shell.h>
 #include "bt_types.h"
 #include "app_io_msg.h"
 #include "app_bt_audio_console.h"
+
+#define BT_AUDIO_CONSOLE_PARAM_BUF_SIZE       40
+#define BT_AUDIO_CONSOLE_NAME_MAX_LEN         (BT_AUDIO_CONSOLE_PARAM_BUF_SIZE - 4)
 
 bool app_bt_audio_send_msg(T_IO_CONSOLE subtype, void *param_buf)
 {
@@ -27,40 +28,45 @@ bool app_bt_audio_send_msg(T_IO_CONSOLE subtype, void *param_buf)
     return app_io_send_msg(&msg);
 }
 
-bool console_bredr(const char *cmd_str, char *buf, size_t buf_len)
+static int app_bt_audio_send_param(const struct shell *shell, void *param_buf)
+{
+    if (app_bt_audio_send_msg(IO_MSG_CONSOLE_STRING_RX, param_buf) == false)
+    {
+        free(param_buf);
+        shell_error(shell, "Failed to send command.");
+        return -EIO;
+    }
+
+    return 0;
+}
+
+static int console_bredr(const struct shell *shell, size_t argc, char **argv)
 {
     char       *subcmd;
-    char       *p_param;
-    int32_t     param_num;
-    uint32_t    param_len;
     uint8_t     action;
-    uint8_t     addr[6];
-    uint8_t     i;
-    uint8_t     value;
+    uint8_t     addr[6] = {0};
+    uint8_t     value = 0;
     void       *param_buf;
 
-    param_num = cli_param_num_get(cmd_str);
-    if (param_num < 1)
+    if (argc < 2)
     {
-        subcmd = (char *)cmd_str;
         goto err;
     }
 
-    subcmd = (char *)cli_param_get(cmd_str, 1, &param_len);
-    subcmd[param_len] = '\0';
+    subcmd = argv[1];
 
     if (!strcmp(subcmd, "addr_set"))
     {
-        subcmd += param_len + 1;
+        if (argc != 9)
+        {
+            goto err;
+        }
 
-        subcmd = (char *)cli_param_get(subcmd, 0, &param_len);
-        subcmd[param_len] = '\0';
-
-        if (!strcmp(subcmd, "local"))
+        if (!strcmp(argv[2], "local"))
         {
             action = BT_AUDIO_ACTION_BREDR_LOCAL_ADDR_SET;
         }
-        else if (!strcmp(subcmd, "remote"))
+        else if (!strcmp(argv[2], "remote"))
         {
             action = BT_AUDIO_ACTION_BREDR_REMOTE_ADDR_SET;
         }
@@ -69,134 +75,141 @@ bool console_bredr(const char *cmd_str, char *buf, size_t buf_len)
             goto err;
         }
 
-        p_param = subcmd + param_len + 1;
-
-        for (i = 0; i < 6; i++)
+        for (uint8_t i = 0; i < 6; i++)
         {
-            addr[i] = (uint8_t)strtol(cli_param_get(p_param, i, &param_len), NULL, 0);
+            addr[i] = (uint8_t)strtol(argv[i + 3], NULL, 0);
         }
     }
     else if (!strcmp(subcmd, "inquiry"))
     {
+        if (argc != 2)
+        {
+            goto err;
+        }
+
         action = BT_AUDIO_ACTION_BREDR_INQUIRY_START;
     }
     else if (!strcmp(subcmd, "name_set"))
     {
+        if (argc < 3)
+        {
+            goto err;
+        }
+
         action = BT_AUDIO_ACTION_BREDR_NAME_SET;
     }
     else if (!strcmp(subcmd, "device_mode_set"))
     {
-        subcmd += param_len + 1;
+        if (argc != 3)
+        {
+            goto err;
+        }
 
-        subcmd = (char *)cli_param_get(subcmd, 0, &param_len);
-        subcmd[param_len] = '\0';
-
-        if (!strcmp(subcmd, "idle"))
+        if (!strcmp(argv[2], "idle"))
         {
             value = 0;
-            action = BT_AUDIO_ACTION_BREDR_DEVICE_MODE_SET;
         }
-        else if (!strcmp(subcmd, "discoverable"))
+        else if (!strcmp(argv[2], "discoverable"))
         {
             value = 1;
-            action = BT_AUDIO_ACTION_BREDR_DEVICE_MODE_SET;
         }
-        else if (!strcmp(subcmd, "connectable"))
+        else if (!strcmp(argv[2], "connectable"))
         {
             value = 2;
-            action = BT_AUDIO_ACTION_BREDR_DEVICE_MODE_SET;
         }
-        else if (!strcmp(subcmd, "discoverable_connectable"))
+        else if (!strcmp(argv[2], "discoverable_connectable"))
         {
             value = 3;
-            action = BT_AUDIO_ACTION_BREDR_DEVICE_MODE_SET;
         }
         else
         {
             goto err;
         }
+
+        action = BT_AUDIO_ACTION_BREDR_DEVICE_MODE_SET;
     }
     else
     {
         goto err;
     }
 
-    param_buf = malloc(40);
-    if (param_buf != NULL)
+    param_buf = malloc(BT_AUDIO_CONSOLE_PARAM_BUF_SIZE);
+    if (param_buf == NULL)
     {
-        uint8_t    *p;
-
-        p = param_buf;
-        LE_UINT16_TO_STREAM(p, GAP_BREDR_ID);
-        LE_UINT8_TO_STREAM(p, action);
-
-        if ((action == BT_AUDIO_ACTION_BREDR_LOCAL_ADDR_SET) ||
-            (action == BT_AUDIO_ACTION_BREDR_REMOTE_ADDR_SET))
-        {
-            ARRAY_TO_STREAM(p, addr, 6);
-        }
-        else if (action == BT_AUDIO_ACTION_BREDR_NAME_SET)
-        {
-            uint8_t  len;
-            len  = buf_len - param_len - 1;
-            if (len + 4 > 40)
-            {
-                LE_UINT8_TO_STREAM(p, 40 - 4);
-                ARRAY_TO_STREAM(p, subcmd + param_len + 1, 40 - 4);
-            }
-            else
-            {
-                LE_UINT8_TO_STREAM(p, len);
-                ARRAY_TO_STREAM(p, subcmd + param_len + 1, len);
-            }
-        }
-        else if (action == BT_AUDIO_ACTION_BREDR_DEVICE_MODE_SET)
-        {
-            LE_UINT8_TO_STREAM(p, value);
-        }
-
-        if (app_bt_audio_send_msg(IO_MSG_CONSOLE_STRING_RX, param_buf) == false)
-        {
-            free(param_buf);
-            goto err;
-        }
+        shell_error(shell, "Failed to allocate command buffer.");
+        return -ENOMEM;
     }
 
-    snprintf(buf, buf_len, "BREDR %s from bt audio.\r\n", subcmd);
-    return false;
+    uint8_t *p = param_buf;
+
+    LE_UINT16_TO_STREAM(p, GAP_BREDR_ID);
+    LE_UINT8_TO_STREAM(p, action);
+
+    if ((action == BT_AUDIO_ACTION_BREDR_LOCAL_ADDR_SET) ||
+        (action == BT_AUDIO_ACTION_BREDR_REMOTE_ADDR_SET))
+    {
+        ARRAY_TO_STREAM(p, addr, 6);
+    }
+    else if (action == BT_AUDIO_ACTION_BREDR_NAME_SET)
+    {
+        uint8_t *name_len_pos = p++;
+        size_t name_len = 0;
+
+        for (size_t i = 2; (i < argc) && (name_len < BT_AUDIO_CONSOLE_NAME_MAX_LEN); i++)
+        {
+            if ((i > 2) && (name_len < BT_AUDIO_CONSOLE_NAME_MAX_LEN))
+            {
+                p[name_len++] = ' ';
+            }
+
+            size_t part_len = strlen(argv[i]);
+            size_t remaining = BT_AUDIO_CONSOLE_NAME_MAX_LEN - name_len;
+
+            if (part_len > remaining)
+            {
+                part_len = remaining;
+            }
+
+            memcpy(p + name_len, argv[i], part_len);
+            name_len += part_len;
+        }
+
+        *name_len_pos = (uint8_t)name_len;
+    }
+    else if (action == BT_AUDIO_ACTION_BREDR_DEVICE_MODE_SET)
+    {
+        LE_UINT8_TO_STREAM(p, value);
+    }
+
+    int ret = app_bt_audio_send_param(shell, param_buf);
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    shell_print(shell, "BREDR %s from bt audio.", subcmd);
+    return 0;
 
 err:
-    snprintf(buf, buf_len, "Invalid param %s.\r\n", subcmd);
-    return false;
+    shell_error(shell,
+                "Usage: bredr <addr_set local|remote addr[6] | inquiry | name_set name | "
+                "device_mode_set mode>");
+    return -EINVAL;
 }
 
-static T_CLI_CMD bt_audio_cmd_bredr =
-{
-    NULL,           /* Next command pointed to NULL. */
-    NULL,           /* Next subcommand. */
-    "bredr",         /* The command string to type. */
-    "\r\nbredr:\r\n configure Bluetooth bredr param\r\n\r\n",
-    console_bredr,   /* The function to run. */
-    -1              /* Zero or more parameters are expected. */
-};
-
-bool console_a2dp(const char *cmd_str, char *buf, size_t buf_len)
+#if (A2DP_DEMO_SUPPORT == 1)
+static int console_a2dp(const struct shell *shell, size_t argc, char **argv)
 {
     char       *subcmd;
-    int32_t     param_num;
-    uint32_t    param_len;
     uint8_t     action;
     void       *param_buf;
 
-    param_num = cli_param_num_get(cmd_str);
-    if (param_num < 1)
+    if (argc != 2)
     {
-        subcmd = (char *)cmd_str;
         goto err;
     }
 
-    subcmd = (char *)cli_param_get(cmd_str, 1, &param_len);
-    subcmd[param_len] = '\0';
+    subcmd = argv[1];
 
     if (!strcmp(subcmd, "connect"))
     {
@@ -227,84 +240,81 @@ bool console_a2dp(const char *cmd_str, char *buf, size_t buf_len)
         goto err;
     }
 
-    param_buf = malloc(40);
-    if (param_buf != NULL)
+    param_buf = malloc(BT_AUDIO_CONSOLE_PARAM_BUF_SIZE);
+    if (param_buf == NULL)
     {
-        uint8_t    *p;
-
-        p = param_buf;
-        LE_UINT16_TO_STREAM(p, A2DP_ID);
-        LE_UINT8_TO_STREAM(p, action);
-
-        if (app_bt_audio_send_msg(IO_MSG_CONSOLE_STRING_RX, param_buf) == false)
-        {
-            free(param_buf);
-            goto err;
-        }
-
-        snprintf(buf, buf_len, "A2DP %s from bt audio.\r\n", subcmd);
+        shell_error(shell, "Failed to allocate command buffer.");
+        return -ENOMEM;
     }
 
-    return false;
+    uint8_t *p = param_buf;
+
+    LE_UINT16_TO_STREAM(p, A2DP_ID);
+    LE_UINT8_TO_STREAM(p, action);
+
+    int ret = app_bt_audio_send_param(shell, param_buf);
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    shell_print(shell, "A2DP %s from bt audio.", subcmd);
+    return 0;
 
 err:
-    snprintf(buf, buf_len, "Invalid param %s (a2dp connect/disconnect).\r\n", subcmd);
-    return false;
+    shell_error(shell, "Usage: a2dp <connect|disconnect|start|suspend|vol+|vol->");
+    return -EINVAL;
 }
 
-static T_CLI_CMD bt_audio_cmd_a2dp =
-{
-    NULL,           /* Next command pointed to NULL. */
-    NULL,           /* Next subcommand. */
-    "a2dp",         /* The command string to type. */
-    "\r\na2dp:\r\n a2dp demo start\r\n\r\n",
-    console_a2dp,   /* The function to run. */
-    -1              /* Zero or more parameters are expected. */
-};
-
-bool console_avrcp(const char *cmd_str, char *buf, size_t buf_len)
+static int console_avrcp(const struct shell *shell, size_t argc, char **argv)
 {
     char       *subcmd;
-    char       *p_param;
-    int32_t     param_num;
-    uint32_t    param_len;
     uint8_t     action;
-    uint8_t     attr_id;
+    uint8_t     attr_id = 0;
     void       *param_buf;
 
-    param_num = cli_param_num_get(cmd_str);
-    if (param_num < 1)
+    if (argc < 2)
     {
-        subcmd = (char *)cmd_str;
         goto err;
     }
 
-    subcmd = (char *)cli_param_get(cmd_str, 1, &param_len);
-    subcmd[param_len] = '\0';
+    subcmd = argv[1];
 
     if (!strcmp(subcmd, "cover_art_connect"))
     {
+        if (argc != 2)
+        {
+            goto err;
+        }
+
         action = BT_AUDIO_ACTION_AVRCP_COVER_ART_CONNECT;
     }
     else if (!strcmp(subcmd, "cover_art_disconnect"))
     {
-        action = BT_AUDIO_ACTION_AVRCP_COVER_ART_DISCONNECT;
-    }
-    else if (!strcmp(subcmd, "cover_art_get"))
-    {
-        action = BT_AUDIO_ACTION_AVRCP_COVER_ART_GET;
-    }
-    else if (!strcmp(subcmd, "attr_get"))
-    {
-        if (param_num != 2)
+        if (argc != 2)
         {
             goto err;
         }
 
-        p_param = subcmd + param_len + 1;
+        action = BT_AUDIO_ACTION_AVRCP_COVER_ART_DISCONNECT;
+    }
+    else if (!strcmp(subcmd, "cover_art_get"))
+    {
+        if (argc != 2)
+        {
+            goto err;
+        }
 
-        attr_id = (uint8_t)strtol(cli_param_get(p_param, 0, &param_len), NULL, 0);
+        action = BT_AUDIO_ACTION_AVRCP_COVER_ART_GET;
+    }
+    else if (!strcmp(subcmd, "attr_get"))
+    {
+        if (argc != 3)
+        {
+            goto err;
+        }
 
+        attr_id = (uint8_t)strtol(argv[2], NULL, 0);
         action = BT_AUDIO_ACTION_AVRCP_ELEM_ATTR_GET;
     }
     else
@@ -312,62 +322,51 @@ bool console_avrcp(const char *cmd_str, char *buf, size_t buf_len)
         goto err;
     }
 
-    param_buf = malloc(40);
-    if (param_buf != NULL)
+    param_buf = malloc(BT_AUDIO_CONSOLE_PARAM_BUF_SIZE);
+    if (param_buf == NULL)
     {
-        uint8_t    *p;
-
-        p = param_buf;
-        LE_UINT16_TO_STREAM(p, AVRCP_ID);
-        LE_UINT8_TO_STREAM(p, action);
-        if (action == BT_AUDIO_ACTION_AVRCP_ELEM_ATTR_GET)
-        {
-            LE_UINT8_TO_STREAM(p, attr_id);
-        }
-
-        if (app_bt_audio_send_msg(IO_MSG_CONSOLE_STRING_RX, param_buf) == false)
-        {
-            free(param_buf);
-            goto err;
-        }
-
-        snprintf(buf, buf_len, "AVRCP %s from bt audio.\r\n", subcmd);
+        shell_error(shell, "Failed to allocate command buffer.");
+        return -ENOMEM;
     }
 
-    return false;
+    uint8_t *p = param_buf;
+
+    LE_UINT16_TO_STREAM(p, AVRCP_ID);
+    LE_UINT8_TO_STREAM(p, action);
+    if (action == BT_AUDIO_ACTION_AVRCP_ELEM_ATTR_GET)
+    {
+        LE_UINT8_TO_STREAM(p, attr_id);
+    }
+
+    int ret = app_bt_audio_send_param(shell, param_buf);
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    shell_print(shell, "AVRCP %s from bt audio.", subcmd);
+    return 0;
 
 err:
-    snprintf(buf, buf_len, "Invalid param %s (avrcp connect/disconnect).\r\n", subcmd);
-    return false;
+    shell_error(shell,
+                "Usage: avrcp <cover_art_connect|cover_art_disconnect|cover_art_get|attr_get id>");
+    return -EINVAL;
 }
+#endif
 
-static T_CLI_CMD bt_audio_cmd_avrcp =
-{
-    NULL,           /* Next command pointed to NULL. */
-    NULL,           /* Next subcommand. */
-    "avrcp",         /* The command string to type. */
-    "\r\navrcp:\r\n avrcp demo start\r\n\r\n",
-    console_avrcp,   /* The function to run. */
-    -1              /* Zero or more parameters are expected. */
-};
-
-bool console_hfp(const char *cmd_str, char *buf, size_t buf_len)
+#if (HFP_DEMO_SUPPORT == 1)
+static int console_hfp(const struct shell *shell, size_t argc, char **argv)
 {
     char       *subcmd;
-    int32_t     param_num;
-    uint32_t    param_len;
     uint8_t     action;
     void       *param_buf;
 
-    param_num = cli_param_num_get(cmd_str);
-    if (param_num < 1)
+    if (argc != 2)
     {
-        subcmd = (char *)cmd_str;
         goto err;
     }
 
-    subcmd = (char *)cli_param_get(cmd_str, 1, &param_len);
-    subcmd[param_len] = '\0';
+    subcmd = argv[1];
 
     if (!strcmp(subcmd, "connect"))
     {
@@ -406,50 +405,42 @@ bool console_hfp(const char *cmd_str, char *buf, size_t buf_len)
         goto err;
     }
 
-    param_buf = malloc(40);
-    if (param_buf != NULL)
+    param_buf = malloc(BT_AUDIO_CONSOLE_PARAM_BUF_SIZE);
+    if (param_buf == NULL)
     {
-        uint8_t    *p;
-
-        p = param_buf;
-        LE_UINT16_TO_STREAM(p, HFP_ID);
-        LE_UINT8_TO_STREAM(p, action);
-
-        if (app_bt_audio_send_msg(IO_MSG_CONSOLE_STRING_RX, param_buf) == false)
-        {
-            free(param_buf);
-            goto err;
-        }
-
-        snprintf(buf, buf_len, "HFP %s from bt audio.\r\n", subcmd);
+        shell_error(shell, "Failed to allocate command buffer.");
+        return -ENOMEM;
     }
 
-    return false;
+    uint8_t *p = param_buf;
+
+    LE_UINT16_TO_STREAM(p, HFP_ID);
+    LE_UINT8_TO_STREAM(p, action);
+
+    int ret = app_bt_audio_send_param(shell, param_buf);
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    shell_print(shell, "HFP %s from bt audio.", subcmd);
+    return 0;
 
 err:
-    snprintf(buf, buf_len, "Invalid param %s (hfp connect/disconnect).\r\n", subcmd);
-    return false;
+    shell_error(shell,
+                "Usage: hfp <connect|disconnect|sco_connect|sco_disconnect|call_incoming|"
+                "call_answer|call_terminate|vendor_at_cmd>");
+    return -EINVAL;
 }
+#endif
 
-static T_CLI_CMD bt_audio_cmd_hfp =
-{
-    NULL,           /* Next command pointed to NULL. */
-    NULL,           /* Next subcommand. */
-    "hfp",          /* The command string to type. */
-    "\r\nhfp:\r\n hfp demo start\r\n\r\n",
-    console_hfp,    /* The function to run. */
-    -1              /* Zero or more parameters are expected. */
-};
+SHELL_CMD_REGISTER(bredr, NULL, "Configure Bluetooth BR/EDR parameters", console_bredr);
 
-void app_bt_audio_cmd_register(void)
-{
-    cli_cmd_register(&bt_audio_cmd_bredr);
 #if (A2DP_DEMO_SUPPORT == 1)
-    cli_cmd_register(&bt_audio_cmd_a2dp);
-    cli_cmd_register(&bt_audio_cmd_avrcp);
+SHELL_CMD_REGISTER(a2dp, NULL, "Control the A2DP demo", console_a2dp);
+SHELL_CMD_REGISTER(avrcp, NULL, "Control the AVRCP demo", console_avrcp);
 #endif
 
 #if (HFP_DEMO_SUPPORT == 1)
-    cli_cmd_register(&bt_audio_cmd_hfp);
+SHELL_CMD_REGISTER(hfp, NULL, "Control the HFP demo", console_hfp);
 #endif
-}

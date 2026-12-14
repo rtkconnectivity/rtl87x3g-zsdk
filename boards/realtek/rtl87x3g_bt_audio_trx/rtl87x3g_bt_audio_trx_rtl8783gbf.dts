@@ -169,10 +169,13 @@
     pinctrl-0 = <&sdhc1_default>;
     pinctrl-1 = <&sdhc1_sleep>;
     pinctrl-names = "default", "sleep";
-    status = "disabled";
+	status = "disabled";
 	sdcard_disk0: sdcard_disk0 {
-//	compatible = "zephyr,sdmmc-disk";
-	compatible = "zephyr,mmc-disk";
+		compatible = "zephyr,sdmmc-disk";
+		status = "disabled";
+	};
+	emmc_disk0: emmc_disk0 {
+		compatible = "zephyr,mmc-disk";
 		status = "disabled";
 	};
 };

@@ -6,10 +6,15 @@
 
 #include "app_spi_common.h"
 #include "app_spi_api.h"
+#include "app_spi_atcmd.h"   /* frame header layout (magic, HDR/cksum lengths) */
 #include "app_dlps.h"
 #include "wifi_8711_app.h"   /* dedicated wifi_8711 task + message queue */
 #include "trace.h"
 #include "os_sync.h"
+
+#if defined(CONFIG_WIFI_8711_CMD)
+#include "spi_atcmd_bulk.h"  /* bulk RX tap */
+#endif
 
 static uint8_t app_spi_xmit_status_bitmask = 0;
 
@@ -45,6 +50,120 @@ void app_spi_enable_dlps(uint8_t bit)
 bool app_spi_is_transmit_done(void)
 {
     return (app_spi_xmit_status_bitmask == 0) ? true : false;
+}
+
+/*============================================================================*
+ *                    SPI RX frame dispatch (the one receive cb)
+ *============================================================================*/
+
+/* The frame header the 8711 puts in front of every payload. */
+typedef struct
+{
+    uint8_t  magic[2];      /* 'A','T' */
+    uint16_t len;           /* payload length */
+    uint8_t  payload[0];
+} spi_rx_frame_hdr_t;
+
+static app_spi_at_text_cb_t     s_at_text_cb;
+static app_spi_data_filter_cb_t s_data_filter;
+static app_spi_data_claim_cb_t  s_data_claim;
+
+void app_spi_rx_set_at_handler(app_spi_at_text_cb_t cb)
+{
+    s_at_text_cb = cb;
+}
+
+void app_spi_rx_set_data_filter(app_spi_data_filter_cb_t cb,
+                                app_spi_data_claim_cb_t claim_fn)
+{
+    s_data_filter = cb;
+    s_data_claim  = claim_fn;
+}
+
+void app_spi_at_text_forward(const uint8_t *text, uint16_t len)
+{
+    if (s_at_text_cb != NULL && text != NULL && len > 0)
+    {
+        s_at_text_cb(text, len);
+    }
+}
+
+/**
+ * @brief The single SPI receive callback: validate the frame, then route its
+ *        payload by kind. Everything the 8711 sends arrives here.
+ *
+ *   oversized / TP window   raw bulk downlink -> counted by the tap, dropped
+ *   anything else           the app's data filter, which pulls out the inbound
+ *                           "[$][SKT][DATA]" records and forwards the rest as
+ *                           AT text (or straight to the AT handler if no filter
+ *                           is installed)
+ *
+ * Routing lives here rather than in the app because it is a property of the
+ * wire format; only the AT-text share needs interpreting, and that is the app's.
+ */
+static void app_spi_rx_frame_cb(uint8_t *p_data, uint16_t data_len)
+{
+    if (p_data == NULL || data_len < (SPI_FRAME_HDR_LEN + SPI_FRAME_CKSUM_LEN))
+    {
+        return;
+    }
+
+    spi_rx_frame_hdr_t *hdr = (spi_rx_frame_hdr_t *)p_data;
+
+    if (hdr->magic[0] != SPI_PROTO_MAGIC_0 || hdr->magic[1] != SPI_PROTO_MAGIC_1)
+    {
+        return;
+    }
+
+    uint16_t payload_len = hdr->len;
+
+    if (SPI_FRAME_HDR_LEN + payload_len + SPI_FRAME_CKSUM_LEN > data_len)
+    {
+        APP_PRINT_ERROR2("[wifi] rx frame: req %d, act %d",
+                         SPI_FRAME_HDR_LEN + payload_len + SPI_FRAME_CKSUM_LEN, data_len);
+        return;
+    }
+    if (payload_len == 0)
+    {
+        return;
+    }
+
+    const uint8_t *payload = hdr->payload;
+
+#if defined(CONFIG_WIFI_8711_CMD)
+    /* 0. The data filter claims this frame: it is mid-record, or the payload
+     *    holds a record tag (maybe after AT text). Either way it is a record's
+     *    bytes, so the bulk tap below must not swallow it (a record is bigger
+     *    than any AT line). */
+    bool claimed = (s_data_claim != NULL) ? s_data_claim(payload, payload_len)
+                   : false;
+
+    if (!claimed)
+    {
+        /* 1. Raw bulk downlink: counted and traced by the byte tap, and kept off
+         *    the AT parser (no newline, it would only overflow its buffer). */
+        if (spi_atcmd_bulk_rx_tap(payload_len))
+        {
+            return;
+        }
+    }
+#endif
+
+    /* 2. AT text, possibly interleaved with "[$][SKT][DATA]" records. The data
+     *    filter splits the two and forwards the text share itself. */
+    if (s_data_filter != NULL)
+    {
+        s_data_filter(payload, payload_len);
+        return;
+    }
+
+    /* 3. No data filter: pure AT text, and what it MEANS is the app's business. */
+    app_spi_at_text_forward(payload, payload_len);
+}
+
+void app_spi_rx_init(void)
+{
+    app_spi_master_module_register(app_spi_rx_frame_cb, 0);
 }
 
 bool app_spi_msg_send(IO_SPI_MSG_TYPE subtype, void *param_buf)

@@ -20,6 +20,9 @@
 #include "app_main.h"
 #include "app_transfer.h"
 #include "app_report.h"
+#if CONFIG_REALTEK_APP_AI_RECORD
+#include "app_ai_record_protocol.h"
+#endif
 
 #include "app_cfg.h"
 #include "app_cfg_nv.h"
@@ -449,6 +452,10 @@ static void app_ble_gap_handle_new_conn_state_evt(uint8_t conn_id, T_GAP_CONN_ST
         if (p_link != NULL)
         {
             uint8_t local_disc_cause = p_link->local_disc_cause;
+#if CONFIG_REALTEK_APP_AI_RECORD
+            record_trans_service_le_disconnected(p_link->conn_handle);
+            app_ai_record_protocol_disconnect(p_link->conn_handle);
+#endif
             rpt_disc_evt(p_link->id, p_link->local_disc_cause);
 
             for (uint8_t i = 0; i < p_link->disc_cb_list.count; i++)
@@ -576,6 +583,10 @@ static void app_ble_gap_handle_new_conn_state_evt(uint8_t conn_id, T_GAP_CONN_ST
                 p_link->tx_event_seqn = 0;
 #endif
             }
+
+#if CONFIG_REALTEK_APP_AI_RECORD
+            record_trans_service_le_connected(p_link->conn_handle);
+#endif
 
 #if F_APP_LE_AUDIO_INITIATOR_SUPPORT
             app_lea_ini_handle_connected(conn_id);

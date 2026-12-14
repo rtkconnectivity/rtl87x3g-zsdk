@@ -31,11 +31,14 @@ config WIFI_8711_ROLE_MASTER
 
 config WIFI_8711_CMD
 	bool "AT-command / TCP-TP command path"
+	depends on WIFI_8711_ROLE_MASTER
 	default n
 	help
 	  Compile the AT-command and TCP throughput test path
 	  (app_spi_atcmd.c, spi_tcp_tp_test.c, app_spi_sd_source.c) and enlarge
-	  SPI_XMIT_SIZE to 16K for bulk transfers.
+	  SPI_XMIT_SIZE to 16K for bulk transfers. Requires the master role: AT
+	  commands are driven toward the 8711 slave, and the shared SPI receive
+	  dispatcher they attach to lives in the master-side app_spi_common.c.
 
 endif # WIFI_8711
 

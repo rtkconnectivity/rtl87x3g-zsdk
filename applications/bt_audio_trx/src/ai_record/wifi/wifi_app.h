@@ -33,17 +33,10 @@ typedef struct
     } u;
 } T_WIFI_MSG;
 
-void wifi_enable(bool enable);
 bool app_send_msg_to_wifitask(T_WIFI_MSG *p_msg);
-void wifi_init(void);
-
-/* Create the WiFi task + msg queue once (quick, non-blocking, idempotent).
- * Safe from a BLE/GATT callback; lets work be posted before wifi_power_on(). */
-void wifi_task_ensure(void);
-
-/* Blocking module bring-up (chip_en timing + SDIO + upload port). Must run on
- * the WiFi task, not a BLE callback. */
-void wifi_power_on(void);
+bool wifi_init(void);
+void wifi_power_on(void *p_msg);
+void wifi_power_off(void);
 
 #ifdef __cplusplus
 }

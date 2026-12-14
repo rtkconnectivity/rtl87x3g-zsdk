@@ -21,8 +21,9 @@
  * - app_spi_atcmd_trigger_send_flow() is a no-op while a command is in flight,
  *   so it is always safe to call after queue_fill(): if the engine is idle it
  *   starts immediately, otherwise the in-flight command's completion starts it.
- * - We reuse the generic ATCMD_RAW table entry (empty prefix) so any AT line
- *   can be sent without adding a dedicated table entry per command.
+ * - Every AT command used here has its own at_cmd_table row (ATCMD_SKTCFG,
+ *   ATCMD_SKTSERVER, ...), so callers pass only the parameter tail and get the
+ *   row's per-command timeout; the response is read by app_spi_atcmd.c.
  */
 
 #include <string.h>
@@ -32,6 +33,7 @@
 #include "os_sched.h"
 #include "app_timer.h"
 #include "app_spi_atcmd.h"
+#include "spi_atcmd_bulk.h"     /* blast TX task + downlink RX byte tap */
 #include "app_spi_sd_source.h"
 #include "spi_tcp_tp_test.h"
 
@@ -92,17 +94,114 @@ typedef enum
 /* ------------------------------------------------------------------ */
 
 static void tp_finish(const char *tag);
+static void tp_report(const char *tag);
+static void tp_pump_one(void);
 
 /**
- * @brief Queue one AT line as a raw command and kick the send engine.
- *        Calling trigger unconditionally is safe (no-op while busy).
+ * @brief Outcome of a setup command queued by tp_send_cmd(). A failed listen
+ *        socket aborts the run: no client will ever connect.
+ *
+ * @param p_result  verdict and the module's terminating line.
+ * @param p_ctx     the command type, carried through for the log.
  */
-static void tp_send_at(const char *at_line)
+static void tp_setup_cmd_done(const T_AT_CMD_RESULT *p_result, void *p_ctx)
 {
-    APP_PRINT_INFO1("[tp] >> %s", TRACE_STRING(at_line));
-    app_spi_atcmd_queue_fill(ATCMD_RAW, (char *)at_line);
+    APP_PRINT_INFO3("[tp] << cmd %d state %d rsp %s", (int)(uint32_t)p_ctx,
+                    p_result->state,
+                    TRACE_STRING(p_result->p_rsp ? p_result->p_rsp : "(timeout)"));
+
+    if (p_result->state != AT_CMD_RSP_STATE_OK &&
+        g_tp.state == TP_ST_SETUP_SERVER)
+    {
+        APP_PRINT_ERROR0("[tp] server setup failed");
+        g_tp.state = TP_ST_IDLE;
+    }
+}
+
+/**
+ * @brief Queue one tabulated AT command (prefix from at_cmd_table) and kick the
+ *        send engine. Calling trigger unconditionally is safe (no-op while busy).
+ *
+ * @param cmd    command type; supplies the "AT+XXX=" prefix.
+ * @param param  parameter tail only, or NULL for a bare command.
+ */
+static void tp_send_cmd(T_SPI_ATCMD_TYPE cmd, const char *param)
+{
+    APP_PRINT_INFO2("[tp] >> cmd %d %s", cmd, TRACE_STRING(param ? param : ""));
+    app_spi_atcmd_queue_fill(cmd, param, NULL, 0, tp_setup_cmd_done,
+                             (void *)(uint32_t)cmd);
     app_spi_atcmd_trigger_send_flow();
 }
+
+/**
+ * @brief Outcome of one uplink AT+SKTSENDRAW: count the chunk and pump the next
+ *        one, keeping exactly one send in flight. A failure stops the run,
+ *        because from here on the byte count would be wrong.
+ *
+ * @param p_result  verdict and the module's terminating line.
+ * @param p_ctx     unused.
+ */
+static void tp_sendraw_done(const T_AT_CMD_RESULT *p_result, void *p_ctx)
+{
+    (void)p_ctx;
+
+    if (g_tp.state != TP_ST_SENDING)
+    {
+        return;                 /* duration elapsed, or the run was stopped */
+    }
+
+    if (p_result->state != AT_CMD_RSP_STATE_OK)
+    {
+        g_tp.err_cnt++;
+        APP_PRINT_ERROR2("[tp] sendraw failed: state %d, rsp %s", p_result->state,
+                         TRACE_STRING(p_result->p_rsp ? p_result->p_rsp : "(timeout)"));
+        tp_finish("uplink stopped (error)");
+        return;
+    }
+
+#if TP_TX_DATA_FROM_SDCARD
+    g_tp.total_bytes += g_tp.last_chunk;   /* actual bytes sent */
+#else
+    g_tp.total_bytes += g_tp.chunk;
+#endif
+    g_tp.ok_cnt++;
+    tp_pump_one();
+}
+
+#if SPI_TCP_TP_TX_TASK
+/**
+ * @brief Outcome of the blast AT+SKTSENDRAW: one terminal ack for the whole
+ *        payload the TX task pushed.
+ *
+ * @param p_result  verdict and the module's terminating line.
+ * @param p_ctx     unused.
+ */
+static void tp_blast_done(const T_AT_CMD_RESULT *p_result, void *p_ctx)
+{
+    (void)p_ctx;
+
+    if (g_tp.state != TP_ST_BLASTING)
+    {
+        return;
+    }
+    g_tp.state = TP_ST_DONE;
+
+    if (p_result->state == AT_CMD_RSP_STATE_OK)
+    {
+        g_tp.total_bytes = g_tp.blast_total;
+        g_tp.ok_cnt = 1;
+        tp_report("uplink blast done");
+    }
+    else
+    {
+        g_tp.err_cnt++;
+        APP_PRINT_ERROR2("[tp] blast sendraw failed: state %d, rsp %s",
+                         p_result->state,
+                         TRACE_STRING(p_result->p_rsp ? p_result->p_rsp : "(timeout)"));
+        tp_report("uplink blast error");
+    }
+}
+#endif /* SPI_TCP_TP_TX_TASK */
 
 /**
  * @brief Issue one AT+SKTSENDRAW transparent send of g_tp.chunk bytes.
@@ -134,13 +233,14 @@ static void tp_pump_one(void)
     g_tp.last_chunk = send_len;
 #endif
 
-    snprintf(cmd_line, sizeof(cmd_line), "AT+SKTSENDRAW=%u,%u\r\n",
-             g_tp.link_id, send_len);
+    /* "AT+SKTSENDRAW=" prefix comes from the ATCMD_SENDRAW table row. */
+    snprintf(cmd_line, sizeof(cmd_line), "%u,%u", g_tp.link_id, send_len);
 
     /* When TP_TX_DATA_FROM_SDCARD==0, send_buf is pre-filled with 'A' in
      * start_uplink; the engine pushes exactly send_len bytes once the slave
      * answers ">>>". */
-    if (!app_spi_atcmd_sendraw(cmd_line, g_tp.send_buf, send_len))
+    if (!app_spi_atcmd_queue_fill(ATCMD_SENDRAW, cmd_line, g_tp.send_buf,
+                                  send_len, tp_sendraw_done, NULL))
     {
         APP_PRINT_ERROR1("[tp] sendraw queue fail (len %u)", send_len);
         return;
@@ -176,8 +276,8 @@ static void tp_finish(const char *tag)
 #endif
     tp_report(tag);
 
-    /* tear the connection down so a follow-up run starts clean */
-    tp_send_at("AT+SKTDEL=0\r\n");
+    /* delete (close) link 0 so a follow-up run starts from a clean socket */
+    tp_send_cmd(ATCMD_SKTDEL, "0");
 }
 
 /**
@@ -223,12 +323,12 @@ static void tp_begin_setup(void)
 
     g_tp.state = TP_ST_SETUP_CFG;
     /* AT+SKTCFG=[snd],[rcv],[nodelay],...  -> nodelay=1 (Nagle off) */
-    tp_send_at("AT+SKTCFG=,,1\r\n");
+    tp_send_cmd(ATCMD_SKTCFG, ",,1");
 
     /* Pre-queue the server command; the engine sends it after SKTCFG's OK. */
-    snprintf(line, sizeof(line), "AT+SKTSERVER=0,1,,%u,1\r\n", g_tp.port);
+    snprintf(line, sizeof(line), "0,1,,%u,1", g_tp.port);
     g_tp.state = TP_ST_SETUP_SERVER;
-    tp_send_at(line);
+    tp_send_cmd(ATCMD_SKTSERVER, line);
 }
 
 /**
@@ -307,59 +407,8 @@ static void tp_at_evt_handler(T_AT_EVT_TYPE evt, void *p_data, uint16_t len)
         }
         break;
 
-    case AT_EVT_CMD_RESPONSE:
-        {
-            T_AT_CMD_RSP_STATE st = AT_CMD_RSP_STATE_OK;
-            if (p_data != NULL && len >= 1)
-            {
-                st = (T_AT_CMD_RSP_STATE)(*(uint8_t *)p_data);
-            }
-
-            if (g_tp.state == TP_ST_SENDING)
-            {
-                if (st == AT_CMD_RSP_STATE_OK)
-                {
-#if TP_TX_DATA_FROM_SDCARD
-                    g_tp.total_bytes += g_tp.last_chunk;   /* actual bytes sent */
-#else
-                    g_tp.total_bytes += g_tp.chunk;
-#endif
-                    g_tp.ok_cnt++;
-                    /* Keep the pipe full: queue the next chunk. */
-                    tp_pump_one();
-                }
-                else
-                {
-                    g_tp.err_cnt++;
-                    APP_PRINT_WARN1("[tp] SKTSEND error (#%u) - stopping", g_tp.err_cnt);
-                    tp_finish("uplink stopped (error)");
-                }
-            }
-            else if (g_tp.state == TP_ST_BLASTING)
-            {
-                /* the whole 0..127 flood was pushed by the TX task; this OK is
-                 * the slave's single terminal ack for the SKTSENDRAW. */
-                g_tp.state = TP_ST_DONE;
-                if (st == AT_CMD_RSP_STATE_OK)
-                {
-                    g_tp.total_bytes = g_tp.blast_total;
-                    g_tp.ok_cnt = 1;
-                    tp_report("uplink blast done");
-                }
-                else
-                {
-                    g_tp.err_cnt++;
-                    APP_PRINT_WARN0("[tp] blast SKTSENDRAW error");
-                    tp_report("uplink blast error");
-                }
-            }
-            else if (g_tp.state == TP_ST_SETUP_SERVER && st == AT_CMD_RSP_STATE_ERROR)
-            {
-                APP_PRINT_ERROR0("[tp] server setup failed");
-                g_tp.state = TP_ST_IDLE;
-            }
-        }
-        break;
+    /* No AT_EVT_CMD_RESPONSE case: every command queued here carries its own
+     * done cb (tp_setup_cmd_done / tp_sendraw_done / tp_blast_done). */
 
     case AT_EVT_UNKNOWN_DATA:
         {
@@ -431,12 +480,11 @@ void app_spi_tcp_tp_wifi_connect(const char *ssid, const char *pwd)
     if (pwd == NULL)  { pwd = ""; }
 
     /* AT+WLCONN= prefix is supplied by the ATCMD_WLCONN table entry. */
-    snprintf(param, sizeof(param), "ssid,%s,pw,%s\r\n", ssid, pwd);
+    snprintf(param, sizeof(param), "ssid,%s,pw,%s", ssid, pwd);
 
     g_tp.state = TP_ST_WIFI_CONNECTING;
     APP_PRINT_INFO1("[tp] connecting wifi: %s", TRACE_STRING(param));
-    app_spi_atcmd_queue_fill(ATCMD_WLCONN, param);
-    app_spi_atcmd_trigger_send_flow();
+    tp_send_cmd(ATCMD_WLCONN, param);
 }
 
 void app_spi_tcp_tp_create_server(uint16_t port)
@@ -453,7 +501,7 @@ void app_spi_tcp_tp_create_server(uint16_t port)
 void app_spi_tcp_tp_query_state(void)
 {
     app_spi_tcp_tp_init();
-    tp_send_at("AT+SKTSTATE\r\n");
+    tp_send_cmd(ATCMD_SKTSTATE, NULL);
 }
 
 void app_spi_tcp_tp_start_uplink(uint8_t link_id, uint16_t chunk, uint16_t duration_s)
@@ -556,8 +604,9 @@ void app_spi_tcp_tp_start_uplink_blast(uint8_t link_id, uint32_t total_bytes)
                     g_tp.link_id, total_bytes);
 
     /* one handshake; the TX task pushes the whole payload on ">>>". The clock
-     * runs until the slave's terminal "OK" (handled in tp_at_evt_handler). */
-    if (!app_spi_atcmd_sendraw_stream(g_tp.link_id, total_bytes))
+     * runs until the slave's terminal "OK" (reported to tp_blast_done). */
+    if (!app_spi_atcmd_sendraw_stream(g_tp.link_id, total_bytes,
+                                      tp_blast_done, NULL))
     {
         APP_PRINT_ERROR0("[tp] sendraw stream start fail");
 #if TP_TX_DATA_FROM_SDCARD
@@ -584,16 +633,15 @@ void app_spi_tcp_tp_create_client(const char *ip, uint16_t port, uint8_t link_id
     g_tp.auto_flow = false;
 
     /* AT+SKTCFG=[snd],[rcv],[nodelay],...  -> nodelay=1 (Nagle off) */
-    tp_send_at("AT+SKTCFG=,,1\r\n");
+    tp_send_cmd(ATCMD_SKTCFG, ",,1");
 
     /* AT+SKTCLIENT=<link_id>,1,,<ip>,<port>,,1
      *   arg0 = link id assigned to this client link (reused for SKTSENDRAW)
      *   1    = TCP
      *   <ip>,<port> = PC-hosted server to connect out to
      *   trailing 1 = auto-recv, so downlink data is pushed to us over SPI. */
-    snprintf(line, sizeof(line), "AT+SKTCLIENT=%u,1,,%s,%u,,1\r\n",
-             link_id, ip, port);
-    tp_send_at(line);
+    snprintf(line, sizeof(line), "%u,1,,%s,%u,,1", link_id, ip, port);
+    tp_send_cmd(ATCMD_SKTCLIENT, line);
 
     g_tp.link_id = link_id;
     g_tp.link_id_known = true;

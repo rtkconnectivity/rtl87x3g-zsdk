@@ -1947,7 +1947,8 @@ T_APP_RESULT app_gfps_read_firmware_version(void)
 #if F_GFPS_COMMON_FINDER_SUPPORT
         if (extend_app_cfg_const.gfps_finder_support &&
             (extend_app_cfg_const.gfps_device_type == GFPS_LOCATOR_TRACKER) &&
-            app_gfps_finder_provisoned())
+            app_gfps_finder_provisoned() &&
+            !app_gfps_finder_owner_authenticated())
         {
             APP_PRINT_TRACE0("gfps finder do not support read firmware version");
             return APP_RESULT_REJECT;

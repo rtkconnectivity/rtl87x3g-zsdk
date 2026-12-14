@@ -58,6 +58,8 @@ typedef struct
     uint8_t gfps_finder_ring_volume_level;
     /*gfps finder beacon BLE link connection id*/
     uint8_t gfps_finder_beacon_conn_id;
+    /*true after owner account key authenticated on the current BLE link, cleared on disconnect*/
+    bool owner_authenticated;
 } T_APP_GFPS_FINDER;
 
 typedef enum
@@ -551,6 +553,8 @@ bool app_gfps_finder_send_ring_rsp(uint8_t ring_state)
  */
 void app_gfps_finder_reset_conn(void)
 {
+    p_app_gfps_finder->owner_authenticated = false;
+
     APP_PRINT_TRACE3("app_gfps_finder_reset_conn: temp_modified_eik.valid %d, device_state %d, provisioned %d",
                      p_app_gfps_finder->p_finder->temp_modified_eik.valid,
                      app_db.device_state, app_gfps_finder_provisioned());
@@ -920,6 +924,7 @@ T_GFPS_FINDER_CAUSE app_gfps_finder_cb(T_GFPS_FINDER_CB_DATA *p_data)
 
     case GFPS_FINDER_EVT_SET_OWNERKEY_VALID:
         {
+            p_app_gfps_finder->owner_authenticated = true;
             app_gfps_account_key_save_ownerkey_valid();
         }
         break;
@@ -936,6 +941,11 @@ err:
     cause = GFPS_FINDER_CAUSE_INVALID_VALUE;
     APP_PRINT_ERROR1("app_gfps_finder_cb: err %d", ret_err);
     return cause;
+}
+
+bool app_gfps_finder_owner_authenticated(void)
+{
+    return p_app_gfps_finder->owner_authenticated;
 }
 
 bool app_gfps_finder_provisoned(void)

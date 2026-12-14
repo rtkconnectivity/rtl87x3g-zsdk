@@ -25,7 +25,7 @@
  *   The slave is set up with auto-recv on, so any TCP data it receives is
  *   pushed --(SPI)--> Master unsolicited. The test simply counts the payload
  *   bytes of every valid SPI frame received during the window (see the RX byte
- *   tap in app_spi_atcmd.c) - this is format-independent and includes the tiny
+ *   tap in spi_atcmd_bulk.c) - this is format-independent and includes the tiny
  *   per-line recv header overhead (< ~1.5% at MSS-sized packets).
  *
  * Slave role:
@@ -106,7 +106,7 @@ extern "C" {
  * Default total payload bytes for the SPI+TCP "blast" uplink test (action 9).
  *
  * One handshake "AT+SKTSENDRAW=<id>,<total>" -> one ">>>" -> the dedicated SPI
- * TX task (see SPI_TCP_TP_TX_TASK in app_spi_atcmd.h) blasts this many bytes to
+ * TX task (see SPI_TCP_TP_TX_TASK in spi_atcmd_bulk.h) blasts this many bytes to
  * the slave as back-to-back SPI_XMIT_SIZE (16 KB) frames carrying a repeating
  * 0..127 pattern, then the slave answers one "OK". Adjust any time; the default
  * is 10 MB of repeated data.
@@ -119,7 +119,7 @@ extern "C" {
  * dedicated TX task streams TP_CFG_BLAST_TOTAL_BYTES to the slave as
  * back-to-back SPI frames, each carrying (SPI_XMIT_SIZE - 8) payload bytes of a
  * continuous 0..127 ramp. Set to 0 to keep the original chunk-pump behaviour.
- * Requires SPI_TCP_TP_TX_TASK == 1 (see app_spi_atcmd.h).
+ * Requires SPI_TCP_TP_TX_TASK == 1 (see spi_atcmd_bulk.h).
  */
 #ifndef TP_UPLINK_USE_BLAST
 #define TP_UPLINK_USE_BLAST         1
@@ -191,7 +191,7 @@ void app_spi_tcp_tp_start_uplink(uint8_t link_id, uint16_t chunk, uint16_t durat
  *        "AT+SKTSENDRAW=<id>,<total>" handshake, then the TX task streams the
  *        whole payload (0..127 ramp) as 16 KB SPI frames without blocking the
  *        APP task. Throughput is total_bytes over the time until the slave's
- *        terminal "OK". Requires SPI_TCP_TP_TX_TASK == 1 (app_spi_atcmd.h).
+ *        terminal "OK". Requires SPI_TCP_TP_TX_TASK == 1 (spi_atcmd_bulk.h).
  * @param link_id      Socket link id to send on (0xFF -> current/seed link id).
  * @param total_bytes  Bytes to blast (0 -> TP_CFG_BLAST_TOTAL_BYTES).
  */

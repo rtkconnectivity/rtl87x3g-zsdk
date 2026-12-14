@@ -8,16 +8,6 @@ message(STATUS "CMAKELIST FOLDER: ${CMAKE_CURRENT_SOURCE_DIR}")
 
 cmake_minimum_required(VERSION 3.20.0)
 
-#===========version generation===========
-include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/version_generate.cmake)
-generate_version()
-#===========version generation===========
-#===========post build===========
-# post build should be called before find_package
-include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/post_build.cmake)
-rtk_post_build()
-#===========post build===========
-
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(ota_demo)
 
@@ -50,6 +40,7 @@ set(headers
     )
 
 foreach(header ${headers})
+    get_filename_component(header "${header}" ABSOLUTE)
     if(EXISTS ${header})
         zephyr_include_directories(${header})
     else()
@@ -58,6 +49,7 @@ foreach(header ${headers})
 endforeach()
 
 foreach(src ${sources})
+    get_filename_component(src "${src}" ABSOLUTE)
     if(EXISTS ${src})
         target_sources(app PRIVATE ${src})
     else()
@@ -70,4 +62,3 @@ target_precompile_headers(app PUBLIC
 			  )
     
 target_include_directories(app PRIVATE src)
-

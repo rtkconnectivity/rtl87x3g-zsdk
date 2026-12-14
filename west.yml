@@ -8,7 +8,7 @@ manifest:
   projects:
   - name: zephyr
     repo-path: rtl87x3g-zephyr
-    revision: aed0a36ed1e1a16eef143576716d1cd1e124310f
+    revision: 0b7bd83b19c3f3d7e2aa4f8e2535efef4d425f8b
     path: zephyrproject/zephyr
     west-commands: scripts/west-commands.yml
   - name: cmsis
@@ -37,22 +37,22 @@ manifest:
     - crypto
   - name: honeygui
     repo-path: HoneyGUI
-    revision: ebe9378874810fd86c239f1def9488878257be6f
+    revision: 4e406caab65d49c05c0956597505e692483e6c69
     path: zephyrproject/modules/honeygui
   - name: lvgl
     repo-path: lvgl
-    revision: 491c579e0dafb49917100d45510e0d741a89d116
+    revision: abf426f6fdfd5f0682ce5bd545174784f7504e54
     path: zephyrproject/modules/lvgl
   - name: hal_realtek
     repo-path: hal_realtek
-    revision: ddf0184c883283586fcca8b2c791fb8d6fea1bd4
+    revision: 1b317426838b418585b3f6e002d9f628ec092009
     path: zephyrproject/modules/hal/realtek
   - name: display
     repo-path: display
-    revision: 44361a88076dd08c72687e2fea6d17d3843526c1
+    revision: 494140ba9a67a2575251c0b2cf00394c2d8786b3
     path: zephyrproject/modules/display
   self:
     path: zephyrproject/realtek-app
     userdata:
       product: common
-      version: v1.0.0.21
+      version: v1.0.0.22

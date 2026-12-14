@@ -262,13 +262,16 @@
 #include "wifi_8711_app.h"
 #endif
 
+#if defined(CONFIG_WIFI_8711_CMD)
+#include "app_wifi_data_path.h" /* transparent uplink/downlink (business layer) */
+#endif
+
 #if (F_APP_SPI_ROLE_MASTER || F_APP_SPI_ROLE_SLAVE)
 #include "app_spi_api.h"
 #endif
 
 #if F_APP_WIFI_UART_CMD
-#include "app_wifi_uart.h"
-#include "app_uart_atcmd.h"
+#include "wifi_app.h"
 #endif
 
 #if (CONFIG_REALTEK_APP_DASHBOARD_WITH_MIJIA_SUPPORT == 1)
@@ -1120,8 +1123,11 @@ int main(void)
 #endif
 
 #if F_APP_WIFI_UART_CMD
-    app_wifi_uart_init();
-    app_uart_atcmd_init();
+    wifi_init();
+#endif
+
+#if defined(CONFIG_WIFI_8711)
+    wifi_8711_init();
 #endif
 
 #if CONFIG_REALTEK_APP_AI_RECORD
@@ -1132,8 +1138,12 @@ int main(void)
     app_rtk_auth_init();
 #endif
 
-#if defined(CONFIG_WIFI_8711)
-    wifi_8711_init();
+#if defined(CONFIG_WIFI_8711_CMD)
+    /* The transparent-data path (uplink push + downlink reassembly), attached
+     * after the module's AT engine is up. It lives here, not in the module, so
+     * wifi_8711 never calls up into the app - an SDK user swaps this one line
+     * for their own business layer and the AT engine keeps working. */
+    app_wifi_data_path_init();
 #endif
 
 #if F_APP_SPI_ROLE_MASTER

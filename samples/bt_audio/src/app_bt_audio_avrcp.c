@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "trace.h"
-#include "console.h"
+#include "app_bt_audio_shell.h"
 #include "audio.h"
 #include "btm.h"
 #include "bt_types.h"

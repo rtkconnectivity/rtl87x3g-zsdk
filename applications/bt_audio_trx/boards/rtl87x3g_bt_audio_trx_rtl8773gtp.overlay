@@ -135,6 +135,10 @@
 	status = "okay";
 };
 
+&emmc_disk0 {
+	status = "okay";
+};
+
 &display_lcd {
 	status = "okay";
 };

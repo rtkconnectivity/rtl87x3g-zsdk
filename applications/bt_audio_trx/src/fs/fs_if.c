@@ -162,7 +162,11 @@ int fs_deinit(struct fs_mount_t *mp)
 
 int32_t disk_power_off(void)
 {
-    if (disk_access_ioctl(FATFS_DISK_NAME, DISK_IOCTL_CTRL_DEINIT, NULL) != 0)
+    if (g_fatfs_disk_name == NULL)
+    {
+        return -1;
+    }
+    if (disk_access_ioctl(g_fatfs_disk_name, DISK_IOCTL_CTRL_DEINIT, NULL) != 0)
     {
         return -1;
     }
@@ -171,7 +175,11 @@ int32_t disk_power_off(void)
 
 int32_t disk_power_on(void)
 {
-    if (disk_access_ioctl(FATFS_DISK_NAME, DISK_IOCTL_CTRL_INIT, NULL) != 0)
+    if (g_fatfs_disk_name == NULL)
+    {
+        return -1;
+    }
+    if (disk_access_ioctl(g_fatfs_disk_name, DISK_IOCTL_CTRL_INIT, NULL) != 0)
     {
         return -1;
     }

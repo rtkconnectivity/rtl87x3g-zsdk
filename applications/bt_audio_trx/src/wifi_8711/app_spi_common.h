@@ -30,20 +30,64 @@ typedef enum
     IO_SPI_MASTER_TRIGGER,
 } IO_SPI_MSG_TYPE;
 
+/**
+ * @brief Handler for the AT-text share of the RX stream. Gets the frame payload
+ *        verbatim: not NUL-terminated and possibly ending mid-line, so it must
+ *        buffer across calls. Runs on the wifi_8711 task.
+ */
+typedef void (*app_spi_at_text_cb_t)(const uint8_t *payload, uint16_t len);
+
+/**
+ * @brief Install the AT-text handler. Installed by the AT engine
+ *        (app_spi_atcmd_init), not called by the app directly.
+ */
+void app_spi_rx_set_at_handler(app_spi_at_text_cb_t cb);
+
+/**
+ * @brief Inbound transparent-DATA filter, installed by the data path outside
+ *        this module. Not installed: the payload goes straight on.
+ * @note  Sees every non-bulk payload BEFORE the AT engine (a binary body may
+ *        contain CRLF) and forwards the AT text share itself.
+ */
+typedef void (*app_spi_data_filter_cb_t)(const uint8_t *payload, uint16_t len);
+
+/**
+ * @brief "This frame is mine": mid-record, or this payload starts a record.
+ * @note  Such a frame must bypass the bulk tap, which would swallow a 16K
+ *        record whole and drop every multi-frame one.
+ *
+ * @param payload  the frame payload (only its head is of interest).
+ * @param len      its length.
+ */
+typedef bool (*app_spi_data_claim_cb_t)(const uint8_t *payload, uint16_t len);
+
+/**
+ * @brief Install the inbound-data filter above. Both NULL restores the direct
+ *        path (payload -> AT engine).
+ *
+ * @param cb        the filter.
+ * @param claim_fn  its "this frame is mine" query; NULL means "never claims".
+ */
+void app_spi_rx_set_data_filter(app_spi_data_filter_cb_t cb,
+                                app_spi_data_claim_cb_t claim_fn);
+
+/** @brief Hand a run of AT text to the engine. Only the data filter calls this,
+ *         to pass on the text share of a mixed frame. */
+void app_spi_at_text_forward(const uint8_t *text, uint16_t len);
+
+/** @brief Attach the frame dispatcher to the SPI master. Call before
+ *         app_spi_master_init(). */
+void app_spi_rx_init(void);
+
 typedef enum
 {
     SPI_GPIO_STATE_INACTIVE,
     SPI_GPIO_STATE_ACTIVE,
 } SPI_GPIO_STATE;
 
-/* Reference bits for the SPI DLPS lock (app_spi_disable_dlps / _enable_dlps).
- * APP_DLPS_ENTER_CHECK_SPI is a single hardware bit, so these form a software
- * refcount over it: DLPS is only actually re-allowed once EVERY holder has
- * released. APP_SPI_XFER_BIT is taken/released per SPI transaction by the master
- * driver; APP_SPI_BLAST_BIT is held for the whole duration of a throughput blast
- * so the per-frame XFER churn never briefly clears the hardware lock while the
- * blast is still streaming (a mid-transfer DLPS entry reconfigures the SPI1
- * clock and loses the in-flight DMA completion). */
+/* Software refcount over the single APP_DLPS_ENTER_CHECK_SPI hardware bit: DLPS
+ * is re-allowed only once every holder released. XFER is per transaction, BLAST
+ * spans a whole blast, so per-frame churn cannot clear the lock mid-stream. */
 #define APP_SPI_TX_BIT                0x00000001
 #define APP_SPI_RX_BIT                0x00000002
 #define APP_SPI_XFER_BIT              0x00000004   /* one in-flight SPI transfer */

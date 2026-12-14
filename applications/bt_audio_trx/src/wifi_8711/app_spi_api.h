@@ -15,6 +15,9 @@ extern "C" {
 #include "rtl876x.h"
 #include "btm.h"
 #define SPI_XMIT_SIZE                   (16*1024)
+/* Max payload in one frame, "ATCMD_SPI_DMA_SIZE - 8" on both sides: a longer Len
+ * makes the slave log "recv_len error" and drop the WHOLE frame. */
+#define SPI_FRAME_PAYLOAD_MAX           (SPI_XMIT_SIZE - 8)
 #define SPI_CMD_SYNC_INVALID            0xFF
 
 typedef enum
@@ -29,6 +32,7 @@ typedef enum
 typedef void (*P_SPI_PARSER)(uint8_t *p_data, uint16_t data_len);
 
 void app_spi_master_init(void);
+void app_spi_master_deinit(void);
 void app_spi_master_rx_parser(void *rx_ctx);
 uint8_t app_spi_master_send_raw_data(uint8_t *p_data, uint16_t len);
 uint8_t app_spi_master_send_raw_data_trigger(void);

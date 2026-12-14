@@ -39,10 +39,6 @@
 #include "app_qdec.h"
 #endif
 
-#if F_APP_WIFI_UART_CMD
-#include "app_wifi_uart.h"
-#endif
-
 #include "app_console.h"
 
 typedef enum
@@ -200,9 +196,6 @@ void app_dlps_exit_callback(void)
         app_console_send_msg(IO_MSG_CONSOLE_BINARY_TX, NULL);
     }
 
-#if F_APP_WIFI_UART_CMD
-    app_wifi_uart_msg_send(IO_WIFI_UART_EXIT_DLPS, NULL);
-#endif
 
 #if F_APP_QDECODE_SUPPORT
     if (app_cfg_const.wheel_support)
